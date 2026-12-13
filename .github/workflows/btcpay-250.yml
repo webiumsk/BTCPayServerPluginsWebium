@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           dotnet build submodules/btcpayserver/BTCPayServer/BTCPayServer.csproj -c Release -m:1 -p:StaticWebAssetsEnabled=false
-          for plugin in BTCPayRaffle CashuMelt SepaInstantQr SatfluxTickets LnAddressConnect Blitz Flash EmailConfirm; do
+          for plugin in BTCPayRaffle CashuMelt SepaInstantQr SatfluxTickets LnAddressConnect Blitz Flash EmailConfirm StoreLanguage; do
             dotnet build "Plugins/BTCPayServer.Plugins.$plugin/BTCPayServer.Plugins.$plugin.csproj" -c Release -m:1 -p:BuildProjectReferences=false
           done
       - name: Existing and security regression tests
