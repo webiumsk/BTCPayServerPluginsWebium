@@ -203,7 +203,9 @@ canonicalizing supported legacy metadata, and
 rather than assigned an arbitrary offset. Explicit instant API clients remain compatible.
 
 Version 2.2.3.1 targets the pinned BTCPay 2.4.7 / .NET 10 host. Install it
-before the dependent Satflux event-form changes. Retain additive schema on rollback;
+before the dependent Satflux event-form changes. Version 2.2.3.3 targets BTCPay 2.5.0
+and is the first version that can send ticket email on that host; upgrade the host and
+the plugin together. Retain additive schema on rollback;
 do not drop metadata or rewrite UTC dates. Normal database backups and the earlier
 checkout reconciliation/worker compatibility constraints still apply. No new environment
 variable, server timezone change, core modification or third-party plugin change is needed.

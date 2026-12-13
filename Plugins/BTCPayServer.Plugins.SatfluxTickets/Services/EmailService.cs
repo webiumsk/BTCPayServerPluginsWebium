@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.Emails.Services;
 using BTCPayServer.Plugins.SatfluxTickets.Data;
+using MailKit;
 using MailKit.Net.Smtp;
 using Microsoft.Extensions.Logging;
 using MimeKit;
@@ -58,9 +59,19 @@ public class EmailService
         return emailBody;
     }
 
+    // Connect through the store's host sender. It applies the host SSRF policy to an SMTP
+    // server a merchant configured, and leaves the operator's own server relay alone.
+    internal static async Task<SmtpClient> CreateSmtpClient(IEmailSender sender, EmailSettings settings)
+    {
+        if (sender is not EmailSender hostSender)
+            throw new InvalidOperationException("The store email sender cannot open an SMTP connection.");
+        return await hostSender.CreateSmtpClient(settings);
+    }
+
     private async Task<EmailDispatchResult> SendBulkEmail(string storeId, IEnumerable<EmailRecipient> recipients)
     {
-        var settings = await (await _emailSender.GetEmailSender(storeId)).GetEmailSettings();
+        var sender = await _emailSender.GetEmailSender(storeId);
+        var settings = await sender.GetEmailSettings();
         if (settings is null || !settings.IsComplete())
             return new EmailDispatchResult { IsSuccessful = false };
 
@@ -72,7 +83,7 @@ public class EmailService
         await Parallel.ForEachAsync(recipientGroups, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (tickets, _) =>
         {
             var recipient = tickets[0];
-            using var client = await settings.CreateSmtpClient();
+            using var client = await CreateSmtpClient(sender, settings);
             try
             {
                 using var message = TicketEmailMessageBuilder.Create(settings, tickets);
@@ -102,7 +113,8 @@ public class EmailService
 
     private async Task<EmailDispatchResult> SendBulkEmail2(string storeId, IEnumerable<EmailRecipient> recipients)
     {
-        var settings = await (await _emailSender.GetEmailSender(storeId)).GetEmailSettings();
+        var sender = await _emailSender.GetEmailSender(storeId);
+        var settings = await sender.GetEmailSettings();
         if (settings is null || !settings.IsComplete())
             return new EmailDispatchResult { IsSuccessful = false };
 
@@ -111,7 +123,7 @@ public class EmailService
         SmtpClient? client = null;
         try
         {
-            client = await settings.CreateSmtpClient();
+            client = await CreateSmtpClient(sender, settings);
             foreach (var recipient in recipients)
             {
                 try

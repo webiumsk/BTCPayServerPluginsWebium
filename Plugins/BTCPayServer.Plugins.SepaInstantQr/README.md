@@ -15,6 +15,7 @@ capabilities.
 
 This candidate combines the isolation repair with the exact BTCPay 2.4.7 host and
 requires BTCPay >=2.4.7. Compatibility-only 0.8.1.1 does not include this repair.
+Version 0.8.2.1 is the same repair rebuilt for BTCPay 2.5.0 and requires BTCPay >=2.5.0.
 
 Automatic confirmation now binds the authenticated source store and observed
 receiving account to the original invoice request before matching credit amount,

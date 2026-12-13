@@ -1,5 +1,7 @@
 # BTCPay 2.4.7 compatibility candidate
 
+> Historical record. The maintained line now targets BTCPay 2.5.0 - see [BTCPAY_2_5_0_COMPATIBILITY.md](BTCPAY_2_5_0_COMPATIBILITY.md). The workflow named below was renamed to `.github/workflows/btcpay-250.yml`.
+
 The compatibility branch targets exact host commit `2868deedd9d911b715fec7306ea9cada36d86bff` (tag `v2.4.7`). The host gitlink, source guard and CI workflow are updated together. Guard checks reject a different revision, tracked source changes, all ignored or untracked host entries outside normal bin/obj outputs directly beneath tracked project directories. This includes response/config/resource/Razor inputs and source links, without an extension allowlist; arbitrary nested bin/obj folders are not exempt. Keep developer-only notes/configuration outside this pinned dependency when qualifying a build. No upstream host source change is required.
 
 ## Candidate versions
