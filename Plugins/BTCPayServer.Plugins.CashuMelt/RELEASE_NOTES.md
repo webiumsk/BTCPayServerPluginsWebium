@@ -1,3 +1,8 @@
+# 1.4.0.10 - BTCPay 2.5.0 compatibility
+
+- Require the exact-tested 2.5.0 host for new rebuilt artifacts and align QRCoder and the PostgreSQL provider to the host versions.
+- No payment algorithm, recovery or migration change.
+
 # 1.4.0.9 - BTCPay 2.4.7 compatibility
 
 - Require the exact-tested 2.4.7 host for new rebuilt artifacts and align QRCoder to the host version.

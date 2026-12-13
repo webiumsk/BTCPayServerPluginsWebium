@@ -1,3 +1,9 @@
+# 2.2.3.3 (BTCPay 2.5.0 compatibility)
+
+- Require BTCPay 2.5.0 for new artifacts. Earlier artifacts cannot send ticket or reminder email on a 2.5.0 host, which ships MailKit 5.
+- Open the SMTP connection through the store's host email sender, so the host SSRF policy applies to a merchant-configured SMTP server. The operator's server relay is unaffected.
+- Align direct package references with the host. No change to orders, payments, recovery, migrations or the Greenfield contract.
+
 # 2.2.3.2 (legacy ticket-type text rendering)
 
 - Preserve bracketed email addresses and following instructions in legacy ticket-type descriptions before the unchanged host rich-text sanitizer runs.

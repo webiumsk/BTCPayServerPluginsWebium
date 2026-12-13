@@ -1,3 +1,9 @@
+# 1.3.2.7 - BTCPay 2.5.0 compatibility
+
+- Require BTCPay 2.5.0 for new artifacts. Earlier artifacts fail on the public raffle pages of a 2.5.0 host.
+- Follow the store's storefront language (store general settings), which replaced the checkout language code. The order stays `?lang=`, store language, browser language, English. The language pack must be installed on the server.
+- Align direct package references with the host. No change to payments, draws, fulfillment or migrations.
+
 # 1.3.2.6 - visible description validation
 
 - Display description validation errors in the shared native create/edit form when sanitized content exceeds its storage limit.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-expected=2868deedd9d911b715fec7306ea9cada36d86bff
+expected=95bc38a49989f27b350713f3b170a581c71c7285
 actual="$(git -C "$repo_root/submodules/btcpayserver" rev-parse HEAD)"
 if [ "$actual" != "$expected" ]; then
-    echo "Build requires the pinned BTCPay Server v2.4.7 source. Run git submodule update --init submodules/btcpayserver." >&2
+    echo "Build requires the pinned BTCPay Server v2.5.0 source. Run git submodule update --init submodules/btcpayserver." >&2
     exit 1
 fi
 
