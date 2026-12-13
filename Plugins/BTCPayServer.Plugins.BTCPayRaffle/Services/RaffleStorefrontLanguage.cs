@@ -17,16 +17,23 @@ public static class RaffleStorefrontLanguage
     /// </returns>
     public static async Task<string?> ResolveCodeAsync(
         string? languagePack,
-        string serverLanguagePack,
-        string? serverLanguageCode,
+        Func<(string Pack, string? Code)> readServerLanguage,
         Func<string, Task<string?>> loadLanguageCode)
     {
         if (string.IsNullOrWhiteSpace(languagePack))
             return null;
         // The host does not load the server's own pack a second time, so its code comes from
         // the translations already in memory.
-        if (string.Equals(languagePack, serverLanguagePack, StringComparison.Ordinal))
-            return serverLanguageCode;
-        return await loadLanguageCode(languagePack);
+        if (ServerCode(languagePack, readServerLanguage()) is { } serverCode)
+            return serverCode;
+        if (await loadLanguageCode(languagePack) is { } code)
+            return code;
+        // The host answers "nothing to load" both for a pack that is not installed and for the
+        // server's own pack. The server language can become this pack while the load is under
+        // way, so look once more before treating the pack as missing.
+        return ServerCode(languagePack, readServerLanguage());
     }
+
+    private static string? ServerCode(string languagePack, (string Pack, string? Code) server)
+        => string.Equals(languagePack, server.Pack, StringComparison.Ordinal) ? server.Code : null;
 }

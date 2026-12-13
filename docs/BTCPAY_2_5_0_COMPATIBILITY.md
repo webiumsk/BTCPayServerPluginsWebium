@@ -56,7 +56,7 @@ All eight plugins build against the unmodified pinned host, and both host guards
 
 | Suite | Passed | Skipped |
 | --- | ---: | ---: |
-| Raffle | 41 | 0 |
+| Raffle | 42 | 0 |
 | Blitz | 85 | 0 |
 | CashuMelt | 165 | 0 |
 | EmailConfirm | 4 | 0 |
@@ -64,7 +64,7 @@ All eight plugins build against the unmodified pinned host, and both host guards
 | LNAddressConnect | 142 | 0 |
 | Satflux Tickets | 230 | 0 |
 | SEPA Instant QR | 174 | 0 |
-| Total | 937 | 0 |
+| Total | 938 | 0 |
 
 The Tickets client suite (`TicketSalesClientTests.cjs`) passes 13/13 from a copy outside the parent package scope, as described in the 2.4.7 record.
 

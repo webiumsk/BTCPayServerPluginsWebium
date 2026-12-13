@@ -57,9 +57,12 @@ public sealed class RaffleUiCultureFilter : IAsyncActionFilter
     {
         try
         {
-            var server = _localizer.ServerTranslations;
-            return await RaffleStorefrontLanguage.ResolveCodeAsync(languagePack, server.LangName,
-                server.LanguageMetadata.Code,
+            return await RaffleStorefrontLanguage.ResolveCodeAsync(languagePack,
+                () =>
+                {
+                    var server = _localizer.ServerTranslations;
+                    return (server.LangName, server.LanguageMetadata.Code);
+                },
                 async pack => (await _localizer.GetUserTranslations(pack))?.LanguageMetadata.Code);
         }
         catch (Exception ex)
