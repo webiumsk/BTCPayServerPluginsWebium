@@ -9,8 +9,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PUBLISH_DIR="$SCRIPT_DIR/bin/publish/$PLUGIN_NAME"
 OUTPUT_DIR="${1:-$REPO_ROOT/packaged}"
 
-# Override PLUGIN_PACKER to point at any checkout containing BTCPayServer.PluginPacker.
-PLUGIN_PACKER="${PLUGIN_PACKER:-$REPO_ROOT/../BTCPayServerPluginsKukks/submodules/btcpayserver/BTCPayServer.PluginPacker}"
+# Packs with the pinned host submodule of this repo; override PLUGIN_PACKER
+# for a layout that keeps BTCPayServer.PluginPacker elsewhere.
+PLUGIN_PACKER="${PLUGIN_PACKER:-$REPO_ROOT/submodules/btcpayserver/BTCPayServer.PluginPacker}"
 
 DOTNET="${DOTNET:-dotnet}"
 if ! command -v "$DOTNET" &>/dev/null; then
@@ -24,7 +25,7 @@ fi
 
 if [ ! -d "$PLUGIN_PACKER" ]; then
     echo "Error: PluginPacker not found at $PLUGIN_PACKER"
-    echo "Ensure BTCPayServerPluginsKukks is cloned as a sibling directory, or set PLUGIN_PACKER."
+    echo "Run 'git submodule update --init submodules/btcpayserver', or set PLUGIN_PACKER."
     exit 1
 fi
 

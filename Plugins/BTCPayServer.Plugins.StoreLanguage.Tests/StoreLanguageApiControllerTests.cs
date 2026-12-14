@@ -81,6 +81,39 @@ public class StoreLanguageApiControllerTests
     }
 
     [Theory]
+    [InlineData("SLOVAK", "SLOVAK")]
+    [InlineData("Slovak", "Slovak")]
+    [InlineData(" Slovak ", " Slovak ")]
+    [InlineData(" SLOVAK ", "SLOVAK")]
+    [InlineData("  Slovak", "Slovak")]
+    public async Task Put_prefers_an_exact_name_over_a_trimmed_or_case_insensitive_one(string requested, string saved)
+    {
+        // The host neither trims nor folds names, so all three can be installed.
+        // The loosest match comes last in the list to prove order does not decide.
+        var host = new FakeHost();
+        host.Installed.Insert(0, new("SLOVAK", "sk-SK", false));
+        host.Installed.Insert(0, new(" Slovak ", "sk-SK", false));
+
+        var payload = Payload(await new StoreLanguageApiController(host).Put("store-1", new() { Language = requested }));
+
+        Assert.Equal(saved, payload.Language);
+        Assert.Equal(saved, host.Stores["store-1"]);
+    }
+
+    [Fact]
+    public async Task Put_does_not_guess_between_names_that_differ_only_in_case()
+    {
+        var host = new FakeHost { Stores = { ["store-1"] = "English" } };
+        host.Installed.Add(new("SLOVAK", "sk-SK", false));
+
+        var result = await new StoreLanguageApiController(host).Put("store-1", new() { Language = "slovak" });
+
+        Assert.Equal(422, Status(result));
+        Assert.Equal("English", host.Stores["store-1"]);
+        Assert.Equal(0, host.Saves);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]

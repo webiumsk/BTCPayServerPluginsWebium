@@ -22,7 +22,7 @@ PUT /api/v1/stores/{storeId}/plugins/store-language
   ```
 
   `language` is `null` while the store follows the server language. `languages` are the translations installed under Server Settings > Translations.
-- **`PUT` body:** `{ "language": "Slovak" }`, or `{ "language": null }` to return the store to the server language. The name is matched without regard to case and saved in its installed spelling. The response has the same shape as `GET`.
+- **`PUT` body:** `{ "language": "Slovak" }`, or `{ "language": null }` to return the store to the server language. An exact name wins; otherwise the name is matched without surrounding whitespace and then without regard to case, and saved in its installed spelling. A name that fits several installed translations only when case is ignored is refused. The response has the same shape as `GET`.
 - **Errors:** `422 language-not-installed` for a language that is not installed (nothing is saved); `404 store-not-found`.
 
 ## Why

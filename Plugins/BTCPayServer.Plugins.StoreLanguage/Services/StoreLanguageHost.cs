@@ -66,8 +66,12 @@ public class StoreLanguageHost(StoreRepository storeRepository, LocalizerService
         // column changed meanwhile is not rolled back by this snapshot. Blob
         // settings saved in the same instant can still be lost - the host's own
         // settings page has the same window.
-        if (store.SetStoreBlob(blob))
-            await storeRepository.UpdateStoreBlob(store);
-        return true;
+        if (!store.SetStoreBlob(blob))
+            return true;
+        await storeRepository.UpdateStoreBlob(store);
+        // UpdateStoreBlob does nothing, and says nothing, when the store was
+        // deleted after the read above. Store ids are never reused, so a store
+        // that is still there now was there for the write.
+        return await storeRepository.FindStore(storeId) is not null;
     }
 }

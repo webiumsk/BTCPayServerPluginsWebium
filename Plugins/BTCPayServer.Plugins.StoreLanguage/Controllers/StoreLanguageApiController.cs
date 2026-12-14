@@ -43,12 +43,11 @@ public class StoreLanguageApiController(IStoreLanguageHost host) : ControllerBas
     public async Task<IActionResult> Put(string storeId, StoreLanguageRequest? request)
     {
         var languages = await host.GetInstalledLanguages();
-        var requested = request?.Language?.Trim();
+        var requested = request?.Language;
         string? language = null;
-        if (!string.IsNullOrEmpty(requested))
+        if (!string.IsNullOrWhiteSpace(requested))
         {
-            // Stores keep the exact name of the translation, so save the installed spelling.
-            language = languages.FirstOrDefault(l => string.Equals(l.Name, requested, StringComparison.OrdinalIgnoreCase))?.Name;
+            language = InstalledName(languages, requested);
             if (language is null)
                 return this.CreateAPIError(422, "language-not-installed", "The selected language is not installed on this server.");
         }
@@ -56,6 +55,25 @@ public class StoreLanguageApiController(IStoreLanguageHost host) : ControllerBas
         if (!await host.SaveStoreLanguage(storeId, language))
             return StoreNotFound();
         return Ok(Result(language, languages));
+    }
+
+    /// <summary>
+    /// The host compares translation names exactly and neither trims them nor
+    /// folds their case, so "Slovak", "SLOVAK" and " Slovak " can all be
+    /// installed. An exact name therefore wins; only when there is none does a
+    /// trimmed, then a case-insensitive, lookup find the installed spelling -
+    /// stores keep the exact name of the translation. A case-insensitive
+    /// lookup that fits several names matches none: guessing would save a
+    /// language the caller did not ask for.
+    /// </summary>
+    static string? InstalledName(IReadOnlyList<StoreLanguageOption> languages, string requested)
+    {
+        var trimmed = requested.Trim();
+        var exact = languages.FirstOrDefault(l => l.Name == requested) ?? languages.FirstOrDefault(l => l.Name == trimmed);
+        if (exact is not null)
+            return exact.Name;
+        var loose = languages.Where(l => string.Equals(l.Name, trimmed, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return loose.Length == 1 ? loose[0].Name : null;
     }
 
     StoreLanguageResult Result(string? language, IReadOnlyList<StoreLanguageOption> languages) => new()
