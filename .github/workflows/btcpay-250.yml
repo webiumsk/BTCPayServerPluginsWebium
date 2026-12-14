@@ -25,6 +25,8 @@ jobs:
       CASHUMELT_TEST_CONNECTION: Host=127.0.0.1;Port=5432;Database=cashu_safety;Username=postgres;Password=cashu-test-only
       TICKETS_ORDER_TEST_CONNECTION: Host=127.0.0.1;Port=5432;Database=satflux_tickets_ordering_ci;Username=postgres;Password=cashu-test-only
       SEPA_ISOLATION_TEST_CONNECTION: Host=127.0.0.1;Port=5432;Database=satflux_sepa_isolation_qa;Username=synthetic;Password=sepa-test-only
+      # Admin connection only: each Store Language test creates and drops its own database.
+      STORE_LANGUAGE_TEST_CONNECTION: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=cashu-test-only
     steps:
       - uses: actions/checkout@v4
       - run: git submodule update --init --depth 1 submodules/btcpayserver

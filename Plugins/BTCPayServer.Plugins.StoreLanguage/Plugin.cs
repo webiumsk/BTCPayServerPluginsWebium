@@ -16,6 +16,7 @@ public class StoreLanguagePlugin : BaseBTCPayServerPlugin
     public override void Execute(IServiceCollection services)
     {
         // The controller is picked up automatically as an MVC application part.
+        services.AddSingleton<StoreLanguageWriter>();
         services.AddSingleton<IStoreLanguageHost, StoreLanguageHost>();
         base.Execute(services);
     }

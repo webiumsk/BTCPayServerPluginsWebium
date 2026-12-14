@@ -28,7 +28,7 @@ public interface IStoreLanguageHost
     Task<bool> SaveStoreLanguage(string storeId, string? language);
 }
 
-public class StoreLanguageHost(StoreRepository storeRepository, LocalizerService localizer) : IStoreLanguageHost
+public class StoreLanguageHost(StoreRepository storeRepository, LocalizerService localizer, StoreLanguageWriter writer) : IStoreLanguageHost
 {
     public string ServerLanguage => localizer.ServerLanguage;
 
@@ -55,23 +55,5 @@ public class StoreLanguageHost(StoreRepository storeRepository, LocalizerService
         return (true, string.IsNullOrEmpty(language) ? null : language);
     }
 
-    public async Task<bool> SaveStoreLanguage(string storeId, string? language)
-    {
-        var store = await storeRepository.FindStore(storeId);
-        if (store is null)
-            return false;
-        var blob = store.GetStoreBlob();
-        blob.StorefrontLanguage = language;
-        // UpdateStoreBlob writes only the blob column, so a store name or another
-        // column changed meanwhile is not rolled back by this snapshot. Blob
-        // settings saved in the same instant can still be lost - the host's own
-        // settings page has the same window.
-        if (!store.SetStoreBlob(blob))
-            return true;
-        await storeRepository.UpdateStoreBlob(store);
-        // UpdateStoreBlob does nothing, and says nothing, when the store was
-        // deleted after the read above. Store ids are never reused, so a store
-        // that is still there now was there for the write.
-        return await storeRepository.FindStore(storeId) is not null;
-    }
+    public Task<bool> SaveStoreLanguage(string storeId, string? language) => writer.Save(storeId, language);
 }

@@ -69,7 +69,7 @@ All eight plugins build against the unmodified pinned host, and both host guards
 
 The Tickets client suite (`TicketSalesClientTests.cjs`) passes 13/13 from a copy outside the parent package scope, as described in the 2.4.7 record.
 
-Store Language API 1.0.0 was added on 2026-12-14 and is not part of the figures above. It builds against the same pinned host and its own suite passes 17/17 (controller logic against a fake host; no database). Its endpoint was not called on a running 2.5.0 host.
+Store Language API 1.0.0 was added on 2026-12-14 and is not part of the figures above. It builds against the same pinned host and its own suite passes 24/24 (controller logic against a fake host, and the conditional settings write against a disposable PostgreSQL 17). Its endpoint was not called on a running 2.5.0 host.
 
 Not verified here:
 

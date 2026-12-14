@@ -1,8 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-    <!-- Lightweight unit-test project for the StoreLanguage plugin (controller
-         behavior against a fake host) - NOT BTCPayServer.Tests/ServerTester -
-         so it builds and runs fast. -->
+    <!-- Lightweight test project for the StoreLanguage plugin - NOT
+         BTCPayServer.Tests/ServerTester - so it builds and runs fast: controller
+         behavior against a fake host, and the conditional settings write against
+         a disposable PostgreSQL database (STORE_LANGUAGE_TEST_CONNECTION). -->
     <PropertyGroup>
         <TargetFramework>net10.0</TargetFramework>
         <!-- xunit.v3 test projects build as executables -->
