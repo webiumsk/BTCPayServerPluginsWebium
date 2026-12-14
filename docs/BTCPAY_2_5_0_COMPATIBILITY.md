@@ -14,6 +14,7 @@ The maintained line targets exact host commit `95bc38a49989f27b350713f3b170a581c
 | Blitz | 1.0.3 | 2.5.0 | Rebuild only |
 | Flash | 1.0.3 | 2.5.0 | Rebuild only |
 | EmailConfirm | 1.0.3 | 2.5.0 | Rebuild only |
+| Store Language API | 1.0.0 | 2.5.0 | New - added after the 2.5.0 upgrade |
 
 These are source versions. No package was built, released or installed as part of this change.
 
@@ -67,6 +68,8 @@ All eight plugins build against the unmodified pinned host, and both host guards
 | Total | 938 | 0 |
 
 The Tickets client suite (`TicketSalesClientTests.cjs`) passes 13/13 from a copy outside the parent package scope, as described in the 2.4.7 record.
+
+Store Language API 1.0.0 was added on 2026-12-14 and is not part of the figures above. It builds against the same pinned host and its own suite passes 24/24 (controller logic against a fake host, and the conditional settings write against a disposable PostgreSQL 17). Its endpoint was not called on a running 2.5.0 host.
 
 Not verified here:
 
