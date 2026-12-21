@@ -211,9 +211,11 @@ public partial class RevolutApiClient
             request.Headers.TryAddWithoutValidation("Revolut-Api-Signature", signature);
         }
 
-        // Do not dispose factory-created HttpClient while returning ResponseHeadersRead.
+        // Buffer the body inside SendAsync so the client's 20 s timeout covers
+        // it too - a response that stalls after its headers must not hold up
+        // the shared polling loop.
         var client = _httpClientFactory.CreateClient("SepaRevolut");
-        return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        return await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
     }
 
     private static string? GetString(JsonElement obj, string property)

@@ -165,6 +165,8 @@ public class RevolutTransactionProcessorTests
     [InlineData("Payment QR-ab29e346f1d841c8a95a63d857490818", "QR-ab29e346f1d841c8a95a63d857490818", false)]
     [InlineData("QR-00000000000000000000000000000001 and QR-00000000000000000000000000000002", "QR-00000000000000000000000000000001", true)]
     [InlineData("QR-00000000000000000000000000000001 /VS1234567890", "QR-00000000000000000000000000000001", true)]
+    [InlineData("/VS123/VS456/", "123", true)]
+    [InlineData("/VS123/VS123/", "123", false)]
     public void Resolves_references_and_flags_ambiguity(string rawRef, string expectedRef, bool expectedAmbiguous)
     {
         var resolved = RevolutTransactionProcessor.ResolveReference(rawRef, out var ambiguous);

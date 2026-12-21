@@ -52,7 +52,9 @@ public partial class RevolutTransactionProcessor
     [GeneratedRegex(@"QR-[0-9a-fA-F]{32}")]
     private static partial Regex EndToEndPattern();
 
-    [GeneratedRegex(@"/VS([0-9]{1,10})(?:/|$)", RegexOptions.IgnoreCase)]
+    // Lookahead: the closing slash also opens the next /VS, so "/VS1/VS2/"
+    // must yield both symbols and be flagged ambiguous.
+    [GeneratedRegex(@"/VS([0-9]{1,10})(?=/|$)", RegexOptions.IgnoreCase)]
     private static partial Regex StructuredVsPattern();
 
     [GeneratedRegex(@"^\d{1,10}$")]
