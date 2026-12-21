@@ -218,12 +218,12 @@ public class SepaMatchingService
         => sourceId is "nop-mqtt" or "nop-rest" or "nop-mqtt:catchup" ? "nop" : sourceId;
 
     private static string DiagnosticSource(string sourceId, bool manual)
-        => manual ? "manual" : SourceFamily(sourceId) is "fio" or "nop" or "bmail" ? SourceFamily(sourceId) : "unknown";
+        => manual ? "manual" : SourceFamily(sourceId) is "fio" or "nop" or "bmail" or "revolut" or "wise" ? SourceFamily(sourceId) : "unknown";
 
     private static string? EvaluateBankEvidence(SepaPaymentRequest request, string sourceId, ConfirmedPayment confirmation)
     {
         var source = SourceFamily(sourceId);
-        if (source is not ("fio" or "nop" or "bmail"))
+        if (source is not ("fio" or "nop" or "bmail" or "revolut" or "wise"))
             return "unknown automatic confirmation source";
 
         // Backend records how the prompt was created. A complementary trusted

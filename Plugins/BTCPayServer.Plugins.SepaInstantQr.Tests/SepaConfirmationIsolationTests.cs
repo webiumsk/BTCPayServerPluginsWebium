@@ -52,7 +52,7 @@ public sealed class SepaIsolationDatabase : IAsyncLifetime
         await reader.DisposeAsync();
         Factory = new SepaDbContextFactory(Options.Create(new DatabaseOptions { ConnectionString = raw }));
         await using var context = Factory.CreateContext();
-        await context.Database.EnsureCreatedAsync();
+        await context.Database.MigrateAsync();
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
@@ -60,6 +60,7 @@ public sealed class SepaIsolationDatabase : IAsyncLifetime
     public async Task ResetAsync()
     {
         await using var context = Factory.CreateContext();
+        await context.SepaStoreWebhooks.ExecuteDeleteAsync();
         await context.SepaPaymentRequests.ExecuteDeleteAsync();
         await context.SepaStoreSettings.ExecuteDeleteAsync();
     }
@@ -421,17 +422,15 @@ public class SepaConfirmationIsolationTests
         var config = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
         var settings = new SepaStoreSettings { StoreId = Store, Iban = OriginalIban, ConfirmationBackend = "fio" };
         config.ApplyCredentials(settings, new SepaBackendCredentials { FioToken = new string('a', 64) });
-        var poller = new SepaPollingHostedService(_database.Factory, config, new NopNotificationProcessor(),
-            new FioApiClient(bank), new FioTransactionProcessor(), matcher,
-            NullLogger<SepaPollingHostedService>.Instance);
-        var poll = typeof(SepaPollingHostedService).GetMethod("PollFioStoreAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(poll);
-        await (Task)poll.Invoke(poller, new object[] { settings, CancellationToken.None })!;
+        var fioSource = new FioSource(new FioApiClient(bank), config, new FioTransactionProcessor(), matcher,
+            NullLogger<FioSource>.Instance);
+
+        await fioSource.PollStoreAsync(settings, CancellationToken.None);
         Assert.Contains(bank.Paths, path => path.Contains("/set-last-id/", StringComparison.Ordinal) && path.EndsWith("/7/", StringComparison.Ordinal));
         Assert.Null((await ReadAsync()).DedupKey);
         Assert.Equal(SepaPaymentRequestState.Pending, (await ReadAsync()).State);
 
-        await (Task)poll.Invoke(poller, new object[] { settings, CancellationToken.None })!;
+        await fioSource.PollStoreAsync(settings, CancellationToken.None);
         Assert.Equal(SepaPaymentRequestState.Confirmed, (await ReadAsync()).State);
         Assert.Equal(2, recorder.Calls);
         Assert.Equal(3, bank.Paths.Count);
@@ -474,13 +473,10 @@ public class SepaConfirmationIsolationTests
         var config = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
         var settings = new SepaStoreSettings { StoreId = Store, Iban = OriginalIban, ConfirmationBackend = "fio" };
         config.ApplyCredentials(settings, new SepaBackendCredentials { FioToken = new string('a', 64) });
-        var poller = new SepaPollingHostedService(_database.Factory, config, new NopNotificationProcessor(),
-            new FioApiClient(bank), new FioTransactionProcessor(), matcher,
-            NullLogger<SepaPollingHostedService>.Instance);
-        var poll = typeof(SepaPollingHostedService).GetMethod("PollFioStoreAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(poll);
+        var fioSource = new FioSource(new FioApiClient(bank), config, new FioTransactionProcessor(), matcher,
+            NullLogger<FioSource>.Instance);
 
-        await (Task)poll.Invoke(poller, new object[] { settings, CancellationToken.None })!;
+        await fioSource.PollStoreAsync(settings, CancellationToken.None);
 
         var review = await ReadAsync();
         Assert.Equal(SepaPaymentRequestState.ManualReview, review.State);

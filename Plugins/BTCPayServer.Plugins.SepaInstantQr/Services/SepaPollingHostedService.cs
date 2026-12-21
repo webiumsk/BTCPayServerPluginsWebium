@@ -7,8 +7,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.SepaInstantQr.Data;
 using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Fio;
-using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Nop;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -16,48 +16,33 @@ using Microsoft.Extensions.Logging;
 namespace BTCPayServer.Plugins.SepaInstantQr.Services;
 
 /// <summary>
-/// Generic polling loop for confirmation backends that need it: the NOP
-/// Lite REST poller (v0.2) and the Fio token API (v0.6); a future
-/// aggregator backend plugs in the same way. Polls only stores that have at
-/// least one PENDING payment request - idle stores cost nothing.
+/// Generic polling loop driving every registered <see cref="IPollingConfirmationSource"/>
+/// (NOP REST, Fio banka, Revolut catch-up, and future polled bank backends).
+/// Polls only stores that have at least one PENDING payment request - idle stores
+/// cost nothing, and each backend's own PollInterval is respected independently.
 /// </summary>
 public class SepaPollingHostedService : BackgroundService
 {
-    // 35 s: the Fio bank minimum is 30 s per token (+ margin); polling
-    // only runs for stores with pending requests, so load stays bounded.
-    private static readonly TimeSpan TickInterval = TimeSpan.FromSeconds(35);
+    private static readonly TimeSpan MasterTickInterval = TimeSpan.FromSeconds(10);
 
     private readonly SepaDbContextFactory _dbContextFactory;
-    private readonly SepaConfigService _configService;
-    private readonly NopNotificationProcessor _processor;
-    private readonly FioApiClient _fioClient;
-    private readonly FioTransactionProcessor _fioProcessor;
-    private readonly SepaMatchingService _matchingService;
+    private readonly Dictionary<string, IPollingConfirmationSource> _pollingSources;
     private readonly ILogger<SepaPollingHostedService> _logger;
-
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastSuccessfulPoll = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastAttempt = new();
 
     public SepaPollingHostedService(
         SepaDbContextFactory dbContextFactory,
-        SepaConfigService configService,
-        NopNotificationProcessor processor,
-        FioApiClient fioClient,
-        FioTransactionProcessor fioProcessor,
-        SepaMatchingService matchingService,
+        IEnumerable<IPollingConfirmationSource> pollingSources,
         ILogger<SepaPollingHostedService> logger)
     {
         _dbContextFactory = dbContextFactory;
-        _configService = configService;
-        _processor = processor;
-        _fioClient = fioClient;
-        _fioProcessor = fioProcessor;
-        _matchingService = matchingService;
+        _pollingSources = pollingSources.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
         _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TickInterval);
+        using var timer = new PeriodicTimer(MasterTickInterval);
         do
         {
             try
@@ -75,8 +60,12 @@ public class SepaPollingHostedService : BackgroundService
         } while (await timer.WaitNextTickSafeAsync(stoppingToken));
     }
 
-    private async Task PollAllAsync(CancellationToken ct)
+    internal async Task PollAllAsync(CancellationToken ct)
     {
+        if (_pollingSources.Count == 0)
+            return;
+
+        var supportedIds = _pollingSources.Keys.ToArray();
         List<SepaStoreSettings> stores;
         try
         {
@@ -94,8 +83,7 @@ public class SepaPollingHostedService : BackgroundService
             stores = await ctx.SepaStoreSettings
                 .AsNoTracking()
                 .Where(s => s.Enabled
-                            && (s.ConfirmationBackend == NopRestPollerSource.BackendId
-                                || s.ConfirmationBackend == FioSource.BackendId)
+                            && supportedIds.Contains(s.ConfirmationBackend)
                             && storeIdsWithPending.Contains(s.StoreId))
                 .ToListAsync(ct);
         }
@@ -107,16 +95,28 @@ public class SepaPollingHostedService : BackgroundService
         foreach (var settings in stores)
         {
             ct.ThrowIfCancellationRequested();
+            if (!_pollingSources.TryGetValue(settings.ConfirmationBackend, out var source))
+                continue;
+
+            // Read per store: an earlier slow store must not backdate this
+            // attempt and let the next tick poll again inside PollInterval.
+            var now = DateTimeOffset.UtcNow;
+            var attemptKey = $"{settings.StoreId}\0{source.Id}";
+            if (_lastAttempt.TryGetValue(attemptKey, out var last) && now - last < source.PollInterval)
+                continue;
+
+            _lastAttempt[attemptKey] = now;
             try
             {
-                if (settings.ConfirmationBackend == FioSource.BackendId)
-                    await PollFioStoreAsync(settings, ct);
-                else
-                    await PollStoreAsync(settings, ct);
+                await source.PollStoreAsync(settings, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (System.Net.Http.HttpRequestException ex)
                 when (ex.StatusCode == System.Net.HttpStatusCode.InternalServerError
-                      && settings.ConfirmationBackend == FioSource.BackendId)
+                      && string.Equals(source.Id, FioSource.BackendId, StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogWarning(
                     "Fio rejected the token for store {StoreId} (nonexistent, expired or not yet active - fresh tokens activate ~5 min after authorization)",
@@ -126,126 +126,6 @@ public class SepaPollingHostedService : BackgroundService
             {
                 _logger.LogWarning(ex, "Confirmation poll failed for store {StoreId} ({Backend})",
                     settings.StoreId, settings.ConfirmationBackend);
-            }
-        }
-    }
-
-    private async Task PollStoreAsync(SepaStoreSettings settings, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(settings.NopPokladnica))
-            return;
-
-        var credentials = _configService.GetCredentials(settings);
-        if (!credentials.HasNopCertificate)
-            return;
-
-        var startedAt = DateTimeOffset.UtcNow;
-        using var client = NopRestClient.Create(credentials, _logger);
-        var json = await client.GetAllTransactionsAsync($"POKLADNICA-{settings.NopPokladnica}", ct);
-
-        if (json.ValueKind != System.Text.Json.JsonValueKind.Array)
-            throw new InvalidOperationException("NOP returned an invalid notification collection.");
-
-        var processingFailed = false;
-        if (json.ValueKind == System.Text.Json.JsonValueKind.Array)
-        {
-            foreach (var element in json.EnumerateArray())
-            {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    var notification = _processor.Parse(element.GetRawText());
-                    if (notification is null)
-                        continue;
-
-                    var confirmed = _processor.ToConfirmedPayment(notification);
-                    if (confirmed is null)
-                        continue;
-
-                    await _matchingService.ProcessAsync(settings.StoreId, NopRestPollerSource.BackendId, confirmed, settings.AmountTolerance, ct);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    processingFailed = true;
-                    // Process the remainder, but leave the completion marker
-                    // unchanged so the full retained set is retried as well.
-                    _logger.LogWarning(ex,
-                        "NOP REST notification processing failed for store {StoreId}; continuing with the batch",
-                        settings.StoreId);
-                }
-            }
-        }
-
-        if (processingFailed)
-            throw new InvalidOperationException("SEPA notification processing did not complete; retry pending confirmations.");
-
-        // Checkpoint advances only after the whole batch was fetched and
-        // walked. Every fetch includes all retained notifications: date_from
-        // filters ID creation and would miss old invoices paid only recently.
-        _lastSuccessfulPoll[settings.StoreId] = startedAt;
-    }
-
-    /// <summary>
-    /// Fio: the cursor ("zarážka") lives server-side per token and advances
-    /// automatically on every non-empty fetch, so there is no local
-    /// checkpoint to keep. Individual broken movements never sink the batch
-    /// - the dedup key (fio:movementId) makes re-deliveries harmless.
-    /// </summary>
-    private async Task PollFioStoreAsync(SepaStoreSettings settings, CancellationToken ct)
-    {
-        var credentials = _configService.GetCredentials(settings);
-        if (!credentials.HasFioToken)
-            return;
-
-        using var document = await _fioClient.GetLastTransactionsAsync(credentials.FioToken!, ct);
-        if (document is null)
-            return; // 30 s rate limit - next tick catches up
-
-        // At-least-once: the fetch advanced the bank-side cursor, so a
-        // movement that fails to process would otherwise be lost. Movements
-        // are processed in id order; on the first failure the cursor is
-        // rewound (documented set-last-id endpoint) to the last movement
-        // that succeeded - or to the pre-fetch cursor when none did - and
-        // the batch is re-delivered next tick. The fio:{movementId} dedup
-        // key makes re-deliveries harmless.
-        var previousCursor = FioTransactionProcessor.GetPreviousCursor(document);
-        long? lastProcessedId = null;
-        foreach (var movement in _fioProcessor.Parse(document))
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                await _matchingService.ProcessAsync(settings.StoreId, FioSource.BackendId, movement.Payment, settings.AmountTolerance, ct);
-                lastProcessedId = movement.MovementId;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                var rewindTo = lastProcessedId ?? previousCursor;
-                _logger.LogWarning(ex,
-                    "Fio movement {MovementId} failed for store {StoreId}; rewinding cursor to {RewindTo}",
-                    movement.MovementId, settings.StoreId, rewindTo);
-                if (rewindTo is not null)
-                {
-                    try
-                    {
-                        await _fioClient.SetLastIdAsync(credentials.FioToken!, rewindTo.Value, ct);
-                    }
-                    catch (Exception rewindEx)
-                    {
-                        _logger.LogError(rewindEx,
-                            "Fio cursor rewind failed for store {StoreId} - movements after {RewindTo} may be lost",
-                            settings.StoreId, rewindTo);
-                    }
-                }
-                return;
             }
         }
     }

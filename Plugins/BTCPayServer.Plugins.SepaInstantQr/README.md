@@ -220,12 +220,24 @@ never leave the server.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/settings` | Current settings (`configured: false` when unset) |
+| GET | `/settings` | Current settings (`configured: false` when unset; exposes `supportedBackends`) |
 | PUT | `/settings` | Create/update settings; syncs the SEPA_INSTANT payment method on the store |
 | POST | `/certificate` | Upload the eKasa certificate: `{ "pfxBase64", "pfxPassword" }` or `{ "certPem", "keyPem" }`, plus `nopEnvironment` |
 | DELETE | `/certificate` | Remove the certificate (a NOP backend falls back to `manual`) |
 | POST | `/fio-token` | Store the Fio API token: `{ "token" }` |
 | DELETE | `/fio-token` | Remove the token (a fio backend falls back to `manual`) |
+| POST | `/revolut/credentials` | Store Revolut Business API key, environment (`SANDBOX`\|`PROD`) and optional Ed25519 private key |
+| DELETE | `/revolut/credentials` | Remove Revolut credentials and webhook (a revolut backend falls back to `manual`) |
+| POST | `/revolut/signing-key/generate` | Generate an Ed25519 signing key pair; returns only `revolutPublicKeyPem` |
+| POST | `/revolut/webhook/register` | Auto-register Revolut Webhook v2 (`TransactionCreated`, `TransactionStateChanged`) on public HTTPS |
+| POST | `/revolut/webhook/secret` | Store a manually configured Revolut webhook signing secret |
+| DELETE | `/revolut/webhook` | Remove the Revolut webhook (60 s catch-up polling remains available) |
+| POST | `/wise/credentials` | Store Wise API token, environment (`SANDBOX`\|`PROD`), optional `profileId` and optional RSA-2048 SCA private key |
+| DELETE | `/wise/credentials` | Remove Wise credentials, SCA key and webhook (a wise backend falls back to `manual`) |
+| POST | `/wise/sca-key/generate` | Generate an RSA-2048 SCA signing key pair for EEA/UK PSD2; returns only `wiseScaPublicKeyPem` |
+| DELETE | `/wise/sca-key` | Remove the stored Wise SCA key |
+| POST | `/wise/webhook/register` | Auto-register Wise `balances#credit` webhook (RSA-SHA256 verified) on public HTTPS |
+| DELETE | `/wise/webhook` | Remove the Wise webhook (60 s catch-up polling remains available) |
 | POST | `/test` | Live test of the configured confirmation backend |
 | GET | `/payment-requests?state=pending\|review` | Awaiting/needs-review payments (newest 100) |
 | POST | `/payment-requests/report` | Amount-verified confirmation report: `{ "reference", "amount", "currency", "dedupKey"? }` - mismatches go to review |

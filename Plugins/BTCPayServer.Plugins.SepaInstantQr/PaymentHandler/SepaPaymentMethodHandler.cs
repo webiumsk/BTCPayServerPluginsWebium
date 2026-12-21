@@ -10,6 +10,7 @@ using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
 using BTCPayServer.Plugins.SepaInstantQr.Services;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Qr;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -21,7 +22,11 @@ public class SepaPaymentMethodHandler : IPaymentMethodHandler
     private readonly SepaConfigService _configService;
     private readonly SepaDbContextFactory _dbContextFactory;
     private readonly IReadOnlyDictionary<string, IQrPayloadBuilder> _qrBuilders;
-    private readonly IReadOnlyDictionary<string, IPaymentConfirmationSource> _confirmationSources;
+    // Confirmation sources (FioSource, RevolutSource, NopRestPollerSource) depend on
+    // SepaMatchingService -> SepaPaymentRecorder -> PaymentMethodHandlerDictionary.
+    // Resolving them lazily breaks the startup DI cycle when BTCPay builds
+    // PaymentMethodHandlerDictionary (e.g. during PluginMigrationRunner startup).
+    private readonly Lazy<IReadOnlyDictionary<string, IPaymentConfirmationSource>> _confirmationSources;
     private readonly ILogger<SepaPaymentMethodHandler> _logger;
 
     public JsonSerializer Serializer { get; }
@@ -31,13 +36,16 @@ public class SepaPaymentMethodHandler : IPaymentMethodHandler
         SepaConfigService configService,
         SepaDbContextFactory dbContextFactory,
         IEnumerable<IQrPayloadBuilder> qrBuilders,
-        IEnumerable<IPaymentConfirmationSource> confirmationSources,
+        IServiceProvider serviceProvider,
         ILogger<SepaPaymentMethodHandler> logger)
     {
         _configService = configService;
         _dbContextFactory = dbContextFactory;
         _qrBuilders = qrBuilders.ToDictionary(b => b.Profile, StringComparer.OrdinalIgnoreCase);
-        _confirmationSources = confirmationSources.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
+        _confirmationSources = new Lazy<IReadOnlyDictionary<string, IPaymentConfirmationSource>>(
+            () => serviceProvider
+                .GetServices<IPaymentConfirmationSource>()
+                .ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase));
         _logger = logger;
         (_, Serializer) = BlobSerializer.CreateSerializer(null as NBitcoin.Network);
     }
@@ -145,7 +153,7 @@ public class SepaPaymentMethodHandler : IPaymentMethodHandler
     {
         // A backend can supply the reference (NOP generateNewTransactionId
         // from the NOP phase on); every v0.1 backend returns null → local.
-        if (_confirmationSources.TryGetValue(settings.ConfirmationBackend, out var source))
+        if (_confirmationSources.Value.TryGetValue(settings.ConfirmationBackend, out var source))
         {
             var acquired = await source.AcquireReferenceAsync(settings, default);
             if (!string.IsNullOrWhiteSpace(acquired))

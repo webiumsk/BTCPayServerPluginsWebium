@@ -1,0 +1,310 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Plugins.SepaInstantQr.Controllers;
+using BTCPayServer.Plugins.SepaInstantQr.Data;
+using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
+using BTCPayServer.Plugins.SepaInstantQr.Services;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Revolut;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Xunit;
+
+namespace BTCPayServer.Plugins.SepaInstantQr.Tests;
+
+public class RevolutSourceTests
+{
+    private const string ValidIban = "LT601010012345678901";
+    private const string OtherIban = "SK6807200002891987426353";
+
+    private sealed class StubHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _respond;
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        public StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond)
+            => _respond = respond;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return _respond(request, cancellationToken);
+        }
+    }
+
+    private sealed class StubHttpClientFactory : IHttpClientFactory
+    {
+        private readonly HttpMessageHandler _handler;
+        public StubHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
+        public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+    }
+
+    private static HttpResponseMessage Json(HttpStatusCode status, string body)
+        => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private static (RevolutSource Source, SepaStoreSettings Settings, StubHandler Handler) CreateSource(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond,
+        Action<SepaBackendCredentials, SepaStoreSettings>? configure = null)
+    {
+        var dbFactory = new SepaDbContextFactory(Options.Create(new DatabaseOptions()));
+        var config = new SepaConfigService(dbFactory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "store-1",
+            Enabled = true,
+            Iban = ValidIban,
+            ConfirmationBackend = RevolutSource.BackendId,
+        };
+        var creds = new SepaBackendCredentials
+        {
+            RevolutEnvironment = "SANDBOX",
+            RevolutApiKey = "rev_synthetic_api_key_12345",
+            RevolutWebhookSigningSecret = "whsec_synthetic_12345",
+            RevolutWebhookToken = "tok_synthetic_1234567890abcdef",
+        };
+        configure?.Invoke(creds, settings);
+        if (settings.EncryptedCredentialsJson is null)
+            config.ApplyCredentials(settings, creds);
+
+        var handler = new StubHandler(respond);
+        var client = new RevolutApiClient(new StubHttpClientFactory(handler));
+        var source = new RevolutSource(
+            client,
+            new RevolutAccountDirectory(client),
+            new RevolutTransactionProcessor(),
+            config,
+            dbFactory,
+            new SepaMatchingService(dbFactory, null!, NullLogger<SepaMatchingService>.Instance),
+            NullLogger<RevolutSource>.Instance);
+        return (source, settings, handler);
+    }
+
+    [Fact]
+    public async Task Test_verifies_configured_iban_against_revolut_bank_details_and_signs_when_key_set()
+    {
+        var (privatePem, publicPem) = RevolutCrypto.GenerateEd25519KeyPair();
+        var handler = new StubHandler((req, _) =>
+        {
+            Assert.Equal("sandbox-b2b.revolut.com", req.RequestUri!.Host);
+            Assert.True(req.Headers.Contains("Revolut-Api-Timestamp"));
+            Assert.True(req.Headers.Contains("Revolut-Api-Signature"));
+            var ts = Assert.Single(req.Headers.GetValues("Revolut-Api-Timestamp"));
+            var sig = Assert.Single(req.Headers.GetValues("Revolut-Api-Signature"));
+            Assert.True(RevolutCrypto.VerifyRequestSignature(
+                publicPem, ts, req.Method.Method, req.RequestUri.AbsolutePath, "", "", sig));
+
+            if (req.RequestUri.AbsolutePath == "/api/1.0/accounts")
+                return Task.FromResult(Json(HttpStatusCode.OK,
+                    "[{\"id\":\"acc-1\",\"name\":\"EUR Main\",\"currency\":\"EUR\",\"state\":\"active\"}]"));
+            if (req.RequestUri.AbsolutePath == "/api/1.0/accounts/acc-1/bank-details")
+                return Task.FromResult(Json(HttpStatusCode.OK,
+                    $"[ {{\"iban\":\"{ValidIban}\",\"bic\":\"REVOLT21\"}} ]"));
+            return Task.FromResult(Json(HttpStatusCode.NotFound, "{}"));
+        });
+
+        var dbFactory = new SepaDbContextFactory(Options.Create(new DatabaseOptions()));
+        var configService = new SepaConfigService(dbFactory, new EphemeralDataProtectionProvider());
+        var signedSettings = new SepaStoreSettings
+        {
+            StoreId = "store-1",
+            Enabled = true,
+            Iban = ValidIban,
+            ConfirmationBackend = RevolutSource.BackendId,
+        };
+        configService.ApplyCredentials(signedSettings, new SepaBackendCredentials
+        {
+            RevolutEnvironment = "SANDBOX",
+            RevolutApiKey = "rev_synthetic_api_key_12345",
+            RevolutSigningPrivateKeyPem = privatePem,
+            RevolutWebhookSigningSecret = "whsec_synthetic_12345",
+        });
+        var client = new RevolutApiClient(new StubHttpClientFactory(handler));
+        var signedSource = new RevolutSource(
+            client,
+            new RevolutAccountDirectory(client),
+            new RevolutTransactionProcessor(),
+            configService,
+            dbFactory,
+            new SepaMatchingService(dbFactory, null!, NullLogger<SepaMatchingService>.Instance),
+            NullLogger<RevolutSource>.Instance);
+
+        var result = await signedSource.TestAsync(signedSettings, CancellationToken.None);
+
+        Assert.True(result.Ok);
+        Assert.Contains(ValidIban, result.Message);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Test_fails_when_configured_store_iban_does_not_belong_to_revolut_accounts()
+    {
+        var (source, settings, _) = CreateSource((req, _) =>
+            req.RequestUri!.AbsolutePath == "/api/1.0/accounts"
+                ? Task.FromResult(Json(HttpStatusCode.OK,
+                    "[{\"id\":\"acc-1\",\"name\":\"EUR\",\"currency\":\"EUR\",\"state\":\"active\"}]"))
+                : Task.FromResult(Json(HttpStatusCode.OK,
+                    $"[ {{\"iban\":\"{OtherIban}\",\"bic\":\"REVOLT21\"}} ]")));
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.False(result.Ok);
+        Assert.Contains("not found", result.Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, "401")]
+    [InlineData(HttpStatusCode.Forbidden, "403")]
+    [InlineData(HttpStatusCode.TooManyRequests, "429")]
+    public async Task Test_maps_http_errors_to_friendly_messages(HttpStatusCode status, string expectedFragment)
+    {
+        var (source, settings, _) = CreateSource((_, _) => Task.FromResult(Json(status, "{}")));
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.False(result.Ok);
+        Assert.Contains(expectedFragment, result.Message);
+    }
+
+    [Fact]
+    public async Task Webhook_rejects_invalid_signature_and_ignores_pending_without_api_calls()
+    {
+        var (source, settings, handler) = CreateSource((_, _) =>
+            throw new InvalidOperationException("Must not call Revolut API for invalid or pending webhooks"));
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(1_780_000_000_000);
+        source.UtcNow = () => now;
+
+        var rawPending = "{\"event\":\"TransactionCreated\",\"data\":{\"id\":\"tx-p\",\"state\":\"pending\"}}";
+        var ts = "1780000000000";
+
+        // Invalid signature -> Unauthorized
+        var badResult = await source.HandleWebhookAsync(
+            settings,
+            new WebhookDelivery(rawPending, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Revolut-Request-Timestamp"] = ts,
+                ["Revolut-Signature"] = "v1=0000",
+            }),
+            CancellationToken.None);
+        Assert.Equal(WebhookHandlingStatus.Unauthorized, badResult.Status);
+
+        // Valid signature + pending state -> Ok, zero API calls
+        var mac = HMACSHA256.HashData(
+            Encoding.UTF8.GetBytes("whsec_synthetic_12345"),
+            Encoding.UTF8.GetBytes($"v1.{ts}.{rawPending}"));
+        var validSig = "v1=" + Convert.ToHexStringLower(mac);
+
+        var pendingResult = await source.HandleWebhookAsync(
+            settings,
+            new WebhookDelivery(rawPending, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Revolut-Request-Timestamp"] = ts,
+                ["Revolut-Signature"] = validSig,
+            }),
+            CancellationToken.None);
+        Assert.Equal(WebhookHandlingStatus.Ok, pendingResult.Status);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Webhook_returns_retryable_error_when_authoritative_revolut_fetch_fails()
+    {
+        var (source, settings, _) = CreateSource((_, _) =>
+            Task.FromResult(Json(HttpStatusCode.ServiceUnavailable, "{}")));
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(1_780_000_000_000);
+        source.UtcNow = () => now;
+
+        var rawBody = "{\"event\":\"TransactionStateChanged\",\"data\":{\"id\":\"tx-1\",\"old_state\":\"pending\",\"new_state\":\"completed\"}}";
+        var ts = "1780000000000";
+        var mac = HMACSHA256.HashData(
+            Encoding.UTF8.GetBytes("whsec_synthetic_12345"),
+            Encoding.UTF8.GetBytes($"v1.{ts}.{rawBody}"));
+        var sig = "v1=" + Convert.ToHexStringLower(mac);
+
+        var result = await source.HandleWebhookAsync(
+            settings,
+            new WebhookDelivery(rawBody, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Revolut-Request-Timestamp"] = ts,
+                ["Revolut-Signature"] = sig,
+            }),
+            CancellationToken.None);
+
+        Assert.Equal(WebhookHandlingStatus.RetryableError, result.Status);
+    }
+
+    [Theory]
+    [InlineData("https://satflux.org", "https://satflux.org")]
+    [InlineData("https://satflux.org/", "https://satflux.org")]
+    [InlineData("http://satflux.org", null)]
+    [InlineData("https://localhost", null)]
+    [InlineData("https://foo.localhost", null)]
+    [InlineData("https://localhost.", null)]
+    [InlineData("https://foo.local.", null)]
+    [InlineData("https://foo.localdomain", null)]
+    [InlineData("https://127.0.0.1", null)]
+    [InlineData("https://0.0.0.0", null)]
+    [InlineData("https://224.0.0.1", null)]
+    [InlineData("https://10.0.0.5", null)]
+    [InlineData("https://192.168.1.10", null)]
+    [InlineData("https://[::ffff:127.0.0.1]", null)]
+    [InlineData("https://[::ffff:169.254.169.254]", null)]
+    [InlineData("https://[::ffff:10.0.0.1]", null)]
+    [InlineData("https://btcpay", null)]
+    [InlineData("https://user:pass@satflux.org", null)]
+    [InlineData("https://satflux.org?foo=bar", null)]
+    public void Public_webhook_base_url_validation_enforces_public_https(string input, string? expected)
+    {
+        Assert.Equal(expected, SepaApiController.ValidatePublicHttpsBaseUrl(input));
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData(".")]
+    [InlineData("abc/def")]
+    [InlineData("abc?x=1")]
+    [InlineData("")]
+    public async Task Api_client_rejects_path_traversal_identifiers(string badId)
+    {
+        var handler = new StubHandler((_, _) => throw new InvalidOperationException("must not be called"));
+        var client = new RevolutApiClient(new StubHttpClientFactory(handler));
+        var creds = new SepaBackendCredentials { RevolutApiKey = "rev_synthetic_12345" };
+
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetAccountIbansAsync(creds, badId, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetTransactionAsync(creds, badId, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.DeleteWebhookAsync(creds, badId, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Account_directory_supports_multi_iban_and_refreshes_cache_on_miss()
+    {
+        var calls = 0;
+        var handler = new StubHandler((_, _) =>
+        {
+            calls++;
+            var body = calls == 1
+                ? $"[{{\"iban\":\"{OtherIban}\"}}]"
+                : $"[{{\"iban\":\"{OtherIban}\"}},{{\"iban\":\"{ValidIban}\"}}]";
+            return Task.FromResult(Json(HttpStatusCode.OK, body));
+        });
+        var directory = new RevolutAccountDirectory(new RevolutApiClient(new StubHttpClientFactory(handler)));
+        var creds = new SepaBackendCredentials { RevolutEnvironment = "SANDBOX", RevolutApiKey = "rev_synthetic_12345" };
+
+        // First call returns OtherIban; expected ValidIban triggers a single refresh and finds ValidIban.
+        var resolved = await directory.ResolveCreditorIbanAsync("store-1", creds, "acc-1", ValidIban, CancellationToken.None);
+        Assert.Equal(ValidIban, resolved);
+        Assert.Equal(2, calls);
+
+        // Second lookup hits warm cache without calling Revolut again.
+        var cached = await directory.ResolveCreditorIbanAsync("store-1", creds, "acc-1", ValidIban, CancellationToken.None);
+        Assert.Equal(ValidIban, cached);
+        Assert.Equal(2, calls);
+    }
+}

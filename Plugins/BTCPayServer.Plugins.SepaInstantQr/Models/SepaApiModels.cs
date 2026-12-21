@@ -18,11 +18,27 @@ public class SepaSettingsData
     public string? Bic { get; set; }
     public string? Message { get; set; }
     public string ConfirmationBackend { get; set; } = "manual";
+    public string[] SupportedBackends { get; set; } = ["manual", "fio", "revolut", "wise", "nop-mqtt", "nop-rest"];
     public string SkQrVariant { get; set; } = "payme";
     public decimal AmountTolerance { get; set; }
     public string NopEnvironment { get; set; } = "INT";
     public bool NopCertSet { get; set; }
     public bool FioTokenSet { get; set; }
+    public string RevolutEnvironment { get; set; } = "PROD";
+    public bool RevolutApiKeySet { get; set; }
+    public bool RevolutSigningKeySet { get; set; }
+    public string? RevolutPublicKeyPem { get; set; }
+    public bool RevolutWebhookRegistered { get; set; }
+    public string? RevolutWebhookPath { get; set; }
+    public string? RevolutWebhookUrl { get; set; }
+    public string WiseEnvironment { get; set; } = "PROD";
+    public bool WiseApiTokenSet { get; set; }
+    public long? WiseProfileId { get; set; }
+    public bool WiseScaKeySet { get; set; }
+    public string? WiseScaPublicKeyPem { get; set; }
+    public bool WiseWebhookRegistered { get; set; }
+    public string? WiseWebhookPath { get; set; }
+    public string? WiseWebhookUrl { get; set; }
     public bool CheckoutConfirmEnabled { get; set; }
     public string? NopVatsk { get; set; }
     public string? NopPokladnica { get; set; }
@@ -51,7 +67,7 @@ public class SepaUpdateSettingsRequest
     public string? Message { get; set; }
 
     [Required]
-    [RegularExpression("manual|fio|nop-mqtt|nop-rest", ErrorMessage = "Unknown confirmation backend.")]
+    [RegularExpression("manual|fio|revolut|wise|nop-mqtt|nop-rest", ErrorMessage = "Unknown confirmation backend.")]
     public string ConfirmationBackend { get; set; } = "manual";
 
     [Required]
@@ -67,6 +83,14 @@ public class SepaUpdateSettingsRequest
     /// <summary>Optional - omitting it keeps the currently stored NOP environment.</summary>
     [RegularExpression("INT|PROD")]
     public string? NopEnvironment { get; set; }
+
+    /// <summary>Optional - omitting it keeps the currently stored Revolut environment.</summary>
+    [RegularExpression("SANDBOX|PROD")]
+    public string? RevolutEnvironment { get; set; }
+
+    /// <summary>Optional - omitting it keeps the currently stored Wise environment.</summary>
+    [RegularExpression("SANDBOX|PROD")]
+    public string? WiseEnvironment { get; set; }
 }
 
 /// <summary>Certificate upload: either PfxBase64 (+PfxPassword) or the CertPem/KeyPem pair.</summary>
@@ -90,6 +114,56 @@ public class SepaFioTokenRequest
     [Required]
     [MaxLength(128)]
     public string Token { get; set; } = string.Empty;
+}
+
+/// <summary>Write-only Revolut Business credentials (API key + optional Ed25519 private key).</summary>
+public class SepaRevolutCredentialsRequest
+{
+    [MaxLength(512)]
+    public string? ApiKey { get; set; }
+
+    [RegularExpression("SANDBOX|PROD")]
+    public string? Environment { get; set; }
+
+    [MaxLength(8192)]
+    public string? SigningPrivateKeyPem { get; set; }
+}
+
+public class SepaRevolutWebhookRegisterRequest
+{
+    [MaxLength(256)]
+    public string? PublicBaseUrl { get; set; }
+}
+
+public class SepaRevolutWebhookSecretRequest
+{
+    [Required]
+    [MaxLength(256)]
+    public string SigningSecret { get; set; } = string.Empty;
+}
+
+/// <summary>Write-only Wise credentials (API token, optional explicit profile ID, optional RSA-2048 SCA private key).</summary>
+public class SepaWiseCredentialsRequest
+{
+    [MaxLength(512)]
+    public string? ApiToken { get; set; }
+
+    [RegularExpression("SANDBOX|PROD")]
+    public string? Environment { get; set; }
+
+    [Range(1, long.MaxValue)]
+    public long? ProfileId { get; set; }
+
+    public bool ClearProfileId { get; set; }
+
+    [MaxLength(16384)]
+    public string? ScaPrivateKeyPem { get; set; }
+}
+
+public class SepaWiseWebhookRegisterRequest
+{
+    [MaxLength(256)]
+    public string? PublicBaseUrl { get; set; }
 }
 
 /// <summary>

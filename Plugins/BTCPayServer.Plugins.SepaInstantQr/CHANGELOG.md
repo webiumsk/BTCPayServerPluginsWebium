@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.9.0.0 - unreleased
+
+- Pluggable confirmation foundation:
+  - Added `IPollingConfirmationSource` and refactored `SepaPollingHostedService`
+    to drive registered polling backends generically with per-backend intervals.
+  - Added `IWebhookConfirmationSource`, `SepaWebhookController`
+    (`POST /plugins/sepa-instant-qr/webhooks/{backend}/{token}`), and the
+    additive `SepaStoreWebhooks` table (SHA-256 hashed 256-bit store tokens).
+  - Exposed `supportedBackends` in Greenfield `GET settings` for consumer
+    capability discovery.
+- **Revolut Business** confirmation backend (`revolut`):
+  - Modern Business API Key authentication with optional Ed25519 request
+    signing (`Revolut-Api-Timestamp` / `Revolut-Api-Signature`) and built-in
+    Ed25519 key-pair generation (pure managed BouncyCastle).
+  - Real-time Webhook v2 push (`TransactionCreated`, `TransactionStateChanged`)
+    with HMAC-SHA256 `Revolut-Signature` + 5-minute timestamp verification and
+    authoritative transaction fetch, plus 60 s catch-up polling for pending
+    requests.
+  - Full Contract v2 isolation: only `state == "completed"` incoming credits
+    qualify, receiving IBAN is live-verified via `accounts/{id}/bank-details`
+    against the immutable original payment request IBAN, and `revolut:{id}`
+    prevents duplicate settlement across webhook and polling deliveries.
+- **Wise** confirmation backend (`wise`):
+  - Personal/Business API token authentication (`api.wise.com` /
+    `api.wise-sandbox.com`) with automatic EEA/UK PSD2 Strong Customer
+    Authentication (`x-2fa-approval` / RSA-SHA256 `X-Signature` challenge-response)
+    and built-in RSA-2048 SCA key-pair generation.
+  - Real-time `balances#credit` webhooks verified with Wise's official RSA-2048
+    public keys (`X-Signature-SHA256`) and strict `profile_id` tenant binding,
+    triggering an immediate authoritative `statement.json` sync, plus 60 s
+    catch-up polling for pending requests.
+  - Full Contract v2 isolation: only `CREDIT` deposits/transfers with structured
+    `details.paymentReference` qualify, receiving IBAN is live-verified via
+    `statement.json` `bankDetails.iban` / `/account-details`, and
+    `wise:{balanceId}:{referenceNumber}` prevents duplicate settlement.
+  - Not yet verified against a live EEA/UK account. Wise's API documentation
+    currently limits balance statement access with personal tokens to accounts
+    based in the US, Canada, Australia, New Zealand, Singapore and Malaysia.
+    "Test confirmation backend" reads a statement, so a passing test is the
+    check that an account can use this backend.
+  - Fixed a startup DI cycle between `PaymentMethodHandlerDictionary` and
+    `SepaPaymentMethodHandler` by lazily resolving confirmation sources.
+
 ## 0.8.2.0 - unreleased
 
 - Integrate account-bound confirmation with the exact BTCPay 2.4.7 host and its

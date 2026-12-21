@@ -1,0 +1,152 @@
+#nullable enable
+using System.Linq;
+using System.Text.Json;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Wise;
+using Xunit;
+
+namespace BTCPayServer.Plugins.SepaInstantQr.Tests;
+
+public class WiseTransactionProcessorTests
+{
+    private readonly WiseTransactionProcessor _processor = new();
+
+    [Fact]
+    public void ParseStatement_EmitsStructuredDepositAndTransferCredits_WithBankDetailsIban()
+    {
+        const string json = """
+        {
+          "bankDetails": { "iban": "BE68 5390 0754 7034" },
+          "query": { "currency": "EUR" },
+          "transactions": [
+            {
+              "type": "CREDIT",
+              "date": "2026-12-21T10:15:30.000Z",
+              "amount": { "value": 42.50, "currency": "EUR" },
+              "referenceNumber": "IN-987654",
+              "details": {
+                "type": "DEPOSIT",
+                "description": "Received money from Alice",
+                "paymentReference": "SEPA2026ABC01"
+              }
+            },
+            {
+              "type": "CREDIT",
+              "date": "2026-12-21T10:20:00.000Z",
+              "amount": 15.00,
+              "referenceNumber": "TR-555555",
+              "details": {
+                "type": "TRANSFER",
+                "description": "Wise transfer",
+                "paymentReference": "SEPA2026ABC02"
+              }
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var credits = _processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR").ToList();
+
+        Assert.Equal(2, credits.Count);
+        Assert.Equal("wise:111:IN-987654", credits[0].BankEventId);
+        Assert.Equal("SEPA2026ABC01", credits[0].Reference);
+        Assert.Equal(42.50m, credits[0].Amount);
+        Assert.Equal("EUR", credits[0].Currency);
+        Assert.Equal("BE68539007547034", credits[0].StatementCreditorIban);
+
+        Assert.Equal("wise:111:TR-555555", credits[1].BankEventId);
+        Assert.Equal("SEPA2026ABC02", credits[1].Reference);
+        Assert.Equal(15.00m, credits[1].Amount);
+        Assert.Equal("EUR", credits[1].Currency);
+    }
+
+    [Fact]
+    public void ParseStatement_SupportsMoneyAdded_StringAmount_FallbackEventId_AndRejectsOverlongReference()
+    {
+        var tooLongRef = new string('X', 65);
+        var json = $$"""
+        {
+          "query": { "currency": "EUR" },
+          "transactions": [
+            {
+              "type": "CREDIT",
+              "date": "2026-12-21T10:25:00.000Z",
+              "amount": "19.95",
+              "details": {
+                "type": "MONEY_ADDED",
+                "paymentReference": "SEPA-MONEY-ADDED"
+              }
+            },
+            {
+              "type": "CREDIT",
+              "date": "2026-12-21T10:30:00.000Z",
+              "amount": { "value": "5.00", "currency": "EUR" },
+              "referenceNumber": "OVERLONG-1",
+              "details": {
+                "type": "DEPOSIT",
+                "paymentReference": "{{tooLongRef}}"
+              }
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var credits = _processor.ParseStatement(doc, balanceId: 77, fallbackCurrency: "EUR").ToList();
+
+        Assert.Single(credits);
+        Assert.Equal("SEPA-MONEY-ADDED", credits[0].Reference);
+        Assert.Equal(19.95m, credits[0].Amount);
+        Assert.StartsWith("wise:77:", credits[0].BankEventId);
+        Assert.True(credits[0].BankEventId.Length > "wise:77:".Length);
+    }
+
+    [Fact]
+    public void ParseStatement_IgnoresDebits_DisallowedTypes_AndUnstructuredDescriptions()
+    {
+        const string json = """
+        {
+          "query": { "currency": "EUR" },
+          "transactions": [
+            {
+              "type": "DEBIT",
+              "amount": { "value": -10.00, "currency": "EUR" },
+              "referenceNumber": "OUT-1",
+              "details": { "type": "TRANSFER", "paymentReference": "SEPA1" }
+            },
+            {
+              "type": "CREDIT",
+              "amount": { "value": 10.00, "currency": "EUR" },
+              "referenceNumber": "CONV-1",
+              "details": { "type": "CONVERSION", "paymentReference": "SEPA2" }
+            },
+            {
+              "type": "CREDIT",
+              "amount": { "value": 10.00, "currency": "EUR" },
+              "referenceNumber": "CARD-1",
+              "details": { "type": "CARD", "paymentReference": "SEPA3" }
+            },
+            {
+              "type": "CREDIT",
+              "amount": { "value": 10.00, "currency": "EUR" },
+              "referenceNumber": "DESC-ONLY",
+              "details": {
+                "type": "DEPOSIT",
+                "description": "Payment SEPA4 without structured paymentReference"
+              }
+            },
+            {
+              "type": "CREDIT",
+              "amount": { "value": 0.00, "currency": "EUR" },
+              "referenceNumber": "ZERO-1",
+              "details": { "type": "DEPOSIT", "paymentReference": "SEPA5" }
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var credits = _processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR").ToList();
+        Assert.Empty(credits);
+    }
+}

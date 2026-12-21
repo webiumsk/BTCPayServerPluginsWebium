@@ -36,7 +36,7 @@ public class SepaSettingsViewModel : IValidatableObject
     public string? Message { get; set; }
 
     [Required]
-    [RegularExpression("manual|fio|nop-mqtt|nop-rest", ErrorMessage = "Unknown confirmation backend.")]
+    [RegularExpression("manual|fio|revolut|wise|nop-mqtt|nop-rest", ErrorMessage = "Unknown confirmation backend.")]
     public string ConfirmationBackend { get; set; } = "manual";
 
     [Range(typeof(decimal), "0", "10")]
@@ -53,6 +53,44 @@ public class SepaSettingsViewModel : IValidatableObject
 
     /// <summary>Read-only display flag.</summary>
     public bool FioTokenSet { get; set; }
+
+    // ── Revolut Business (write-only secrets; never rendered back) ──
+    [RegularExpression("SANDBOX|PROD")]
+    public string RevolutEnvironment { get; set; } = "PROD";
+
+    [MaxLength(512)]
+    public string? RevolutApiKey { get; set; }
+
+    [MaxLength(256)]
+    public string? RevolutWebhookSecret { get; set; }
+
+    public bool ClearRevolutCredentials { get; set; }
+
+    /// <summary>Read-only display state for Revolut.</summary>
+    public bool RevolutApiKeySet { get; set; }
+    public bool RevolutSigningKeySet { get; set; }
+    public string? RevolutPublicKeyPem { get; set; }
+    public bool RevolutWebhookRegistered { get; set; }
+    public string? RevolutWebhookUrl { get; set; }
+
+    // ── Wise Business / Platform (write-only secrets; never rendered back) ──
+    [RegularExpression("SANDBOX|PROD")]
+    public string WiseEnvironment { get; set; } = "PROD";
+
+    [MaxLength(512)]
+    public string? WiseApiToken { get; set; }
+
+    [Range(1, long.MaxValue)]
+    public long? WiseProfileId { get; set; }
+
+    public bool ClearWiseCredentials { get; set; }
+
+    /// <summary>Read-only display state for Wise.</summary>
+    public bool WiseApiTokenSet { get; set; }
+    public bool WiseScaKeySet { get; set; }
+    public string? WiseScaPublicKeyPem { get; set; }
+    public bool WiseWebhookRegistered { get; set; }
+    public string? WiseWebhookUrl { get; set; }
 
     // ── NOP certificate upload (write-only; secrets never render back) ──
     [RegularExpression("INT|PROD")]

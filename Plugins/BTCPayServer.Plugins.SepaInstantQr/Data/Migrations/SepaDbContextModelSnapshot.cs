@@ -187,6 +187,48 @@ namespace BTCPayServer.Plugins.SepaInstantQr.Data.Migrations
 
                     b.ToTable("SepaStoreSettings", "BTCPayServer.Plugins.SepaInstantQr");
                 });
+
+            modelBuilder.Entity("BTCPayServer.Plugins.SepaInstantQr.Data.Entities.SepaStoreWebhook", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Backend")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ExternalWebhookId")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
+                    b.Property<string>("StoreId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Backend", "TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("StoreId", "Backend")
+                        .IsUnique();
+
+                    b.ToTable("SepaStoreWebhooks", "BTCPayServer.Plugins.SepaInstantQr");
+                });
 #pragma warning restore 612, 618
         }
     }

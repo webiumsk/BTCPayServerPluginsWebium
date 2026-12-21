@@ -12,6 +12,7 @@ public class SepaDbContext : DbContext
 
     public DbSet<SepaStoreSettings> SepaStoreSettings { get; set; }
     public DbSet<SepaPaymentRequest> SepaPaymentRequests { get; set; }
+    public DbSet<SepaStoreWebhook> SepaStoreWebhooks { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -32,6 +33,12 @@ public class SepaDbContext : DbContext
             entity.HasIndex(e => e.State);
             entity.HasIndex(e => e.DedupKey).IsUnique().HasFilter("\"DedupKey\" IS NOT NULL");
             entity.Property(e => e.AmountDue).HasPrecision(18, 2);
+        });
+
+        modelBuilder.Entity<SepaStoreWebhook>(entity =>
+        {
+            entity.HasIndex(e => new { e.Backend, e.TokenHash }).IsUnique();
+            entity.HasIndex(e => new { e.StoreId, e.Backend }).IsUnique();
         });
     }
 }

@@ -98,15 +98,78 @@ public class NopMqttSource : NopSourceBase
     public override bool RequiresPolling => false;
 }
 
-public class NopRestPollerSource : NopSourceBase
+public class NopRestPollerSource : NopSourceBase, IPollingConfirmationSource
 {
     public const string BackendId = "nop-rest";
 
-    public NopRestPollerSource(SepaConfigService configService, ILogger<NopRestPollerSource> logger)
+    private readonly NopNotificationProcessor _processor;
+    private readonly SepaMatchingService _matchingService;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _lastSuccessfulPoll = new();
+
+    public NopRestPollerSource(
+        SepaConfigService configService,
+        NopNotificationProcessor processor,
+        SepaMatchingService matchingService,
+        ILogger<NopRestPollerSource> logger)
         : base(configService, logger)
     {
+        _processor = processor;
+        _matchingService = matchingService;
     }
 
     public override string Id => BackendId;
     public override bool RequiresPolling => true;
+    public TimeSpan PollInterval => TimeSpan.FromSeconds(35);
+
+    public async Task PollStoreAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(settings.NopPokladnica))
+            return;
+
+        var credentials = ConfigService.GetCredentials(settings);
+        if (!credentials.HasNopCertificate)
+            return;
+
+        var startedAt = DateTimeOffset.UtcNow;
+        using var client = NopRestClient.Create(credentials, Logger);
+        var json = await client.GetAllTransactionsAsync($"POKLADNICA-{settings.NopPokladnica}", cancellationToken);
+
+        if (json.ValueKind != System.Text.Json.JsonValueKind.Array)
+            throw new InvalidOperationException("NOP returned an invalid notification collection.");
+
+        var processingFailed = false;
+        foreach (var element in json.EnumerateArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var notification = _processor.Parse(element.GetRawText());
+                if (notification is null)
+                    continue;
+
+                var confirmed = _processor.ToConfirmedPayment(notification);
+                if (confirmed is null)
+                    continue;
+
+                await _matchingService.ProcessAsync(
+                    settings.StoreId, BackendId, confirmed, settings.AmountTolerance, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                processingFailed = true;
+                Logger.LogWarning(ex,
+                    "NOP REST notification processing failed for store {StoreId}; continuing with the batch",
+                    settings.StoreId);
+            }
+        }
+
+        if (processingFailed)
+            throw new InvalidOperationException("SEPA notification processing did not complete; retry pending confirmations.");
+
+        _lastSuccessfulPoll[settings.StoreId] = startedAt;
+    }
 }

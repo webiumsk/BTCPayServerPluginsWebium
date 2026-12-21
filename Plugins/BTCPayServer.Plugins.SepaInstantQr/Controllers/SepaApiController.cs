@@ -15,6 +15,8 @@ using BTCPayServer.Plugins.SepaInstantQr.PaymentHandler;
 using BTCPayServer.Plugins.SepaInstantQr.Services;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Nop;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Revolut;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Wise;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Stores;
 using Microsoft.AspNetCore.Authorization;
@@ -43,6 +45,9 @@ public class SepaApiController : ControllerBase
     private readonly SepaMatchingService _matchingService;
     private readonly PaymentMethodHandlerDictionary _handlers;
     private readonly NopPublicClient _nopPublicClient;
+    private readonly RevolutApiClient _revolutApiClient;
+    private readonly WiseApiClient _wiseApiClient;
+    private readonly WiseAccountDirectory _wiseAccountDirectory;
     private readonly Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
 
     public SepaApiController(
@@ -53,6 +58,9 @@ public class SepaApiController : ControllerBase
         SepaMatchingService matchingService,
         PaymentMethodHandlerDictionary handlers,
         NopPublicClient nopPublicClient,
+        RevolutApiClient revolutApiClient,
+        WiseApiClient wiseApiClient,
+        WiseAccountDirectory wiseAccountDirectory,
         IEnumerable<IPaymentConfirmationSource> confirmationSources)
     {
         _storeRepository = storeRepository;
@@ -62,6 +70,9 @@ public class SepaApiController : ControllerBase
         _matchingService = matchingService;
         _handlers = handlers;
         _nopPublicClient = nopPublicClient;
+        _revolutApiClient = revolutApiClient;
+        _wiseApiClient = wiseApiClient;
+        _wiseAccountDirectory = wiseAccountDirectory;
         _confirmationSources = confirmationSources.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
     }
 
@@ -98,6 +109,10 @@ public class SepaApiController : ControllerBase
         settings.CheckoutConfirmEnabled = request.CheckoutConfirmEnabled;
         settings.AmountTolerance = request.AmountTolerance;
 
+        if (!_confirmationSources.ContainsKey(request.ConfirmationBackend))
+            return Problem(statusCode: 400,
+                detail: $"Unknown confirmation backend '{request.ConfirmationBackend}'.");
+
         if (request.ConfirmationBackend.StartsWith("nop-", StringComparison.Ordinal)
             && string.IsNullOrEmpty(settings.NopVatsk))
             return Problem(statusCode: 400,
@@ -108,16 +123,44 @@ public class SepaApiController : ControllerBase
             return Problem(statusCode: 400,
                 detail: "The Fio backend needs an API token - store it first (POST fio-token).");
 
+        if (request.ConfirmationBackend == RevolutSource.BackendId
+            && !_configService.GetCredentials(settings).HasRevolutApiKey)
+            return Problem(statusCode: 400,
+                detail: "The Revolut backend needs an API key - store it first (POST revolut/credentials).");
+
+        if (request.ConfirmationBackend == WiseSource.BackendId
+            && !_configService.GetCredentials(settings).HasWiseApiToken)
+            return Problem(statusCode: 400,
+                detail: "The Wise backend needs an API token - store it first (POST wise/credentials).");
+
         // Environment changes without re-uploading material go through the
         // certificate service so the encrypted blob stays consistent; an
         // omitted nopEnvironment keeps the stored one instead of silently
         // resetting a PROD store to INT.
-        var environment = request.NopEnvironment
-                          ?? _configService.GetCredentials(settings).NopEnvironment;
+        var existingCredentials = _configService.GetCredentials(settings);
+        var environment = request.NopEnvironment ?? existingCredentials.NopEnvironment;
         var error = _certificateService.Apply(settings,
             new SepaCertificateUpload(null, null, null, null, environment));
         if (error is not null)
             return Problem(statusCode: 400, detail: error);
+
+        if (!string.IsNullOrEmpty(request.RevolutEnvironment))
+        {
+            var updatedCredentials = _configService.GetCredentials(settings) with
+            {
+                RevolutEnvironment = request.RevolutEnvironment.ToUpperInvariant(),
+            };
+            _configService.ApplyCredentials(settings, updatedCredentials);
+        }
+
+        if (!string.IsNullOrEmpty(request.WiseEnvironment))
+        {
+            var updatedCredentials = _configService.GetCredentials(settings) with
+            {
+                WiseEnvironment = request.WiseEnvironment.ToUpperInvariant(),
+            };
+            _configService.ApplyCredentials(settings, updatedCredentials);
+        }
 
         await _configService.SaveSettingsAsync(settings, cancellationToken);
         await SyncPaymentMethodConfigAsync(store, request.Enabled);
@@ -203,6 +246,508 @@ public class SepaApiController : ControllerBase
 
         await _configService.SaveSettingsAsync(settings, cancellationToken);
         return Ok(Map(settings));
+    }
+
+    [HttpPost("revolut/credentials")]
+    public async Task<IActionResult> SetRevolutCredentials(
+        string storeId, [FromBody] SepaRevolutCredentialsRequest request, CancellationToken cancellationToken)
+    {
+        if (!ModelState.IsValid)
+            return ValidationProblem(ModelState);
+
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var credentials = _configService.GetCredentials(settings);
+
+        var apiKey = credentials.RevolutApiKey;
+        if (!string.IsNullOrWhiteSpace(request.ApiKey))
+        {
+            var trimmedKey = request.ApiKey.Trim();
+            if (trimmedKey.Length < 10 || trimmedKey.Any(char.IsWhiteSpace))
+                return Problem(statusCode: 400, detail: "The Revolut API key format is invalid.");
+            apiKey = trimmedKey;
+        }
+
+        var signingKey = credentials.RevolutSigningPrivateKeyPem;
+        if (!string.IsNullOrWhiteSpace(request.SigningPrivateKeyPem))
+        {
+            try
+            {
+                _ = RevolutCrypto.DerivePublicKeyPem(request.SigningPrivateKeyPem);
+                signingKey = request.SigningPrivateKeyPem.Trim();
+            }
+            catch (FormatException ex)
+            {
+                return Problem(statusCode: 400, detail: ex.Message);
+            }
+        }
+
+        var env = !string.IsNullOrWhiteSpace(request.Environment)
+            ? request.Environment.Trim().ToUpperInvariant()
+            : credentials.RevolutEnvironment;
+
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return Problem(statusCode: 400, detail: "A Revolut API key is required.");
+
+        // Pre-provision a URL token (without inserting into SepaStoreWebhooks yet)
+        // so manual webhook setup can display the store's webhook URL before the
+        // merchant copies back Revolut's signing secret.
+        var webhookToken = !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
+            ? credentials.RevolutWebhookToken
+            : SepaConfigService.GenerateWebhookToken();
+
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            RevolutApiKey = apiKey,
+            RevolutEnvironment = env,
+            RevolutSigningPrivateKeyPem = signingKey,
+            RevolutWebhookToken = webhookToken,
+        });
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpDelete("revolut/credentials")]
+    public async Task<IActionResult> ClearRevolutCredentials(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return NotFound();
+
+        var credentials = _configService.GetCredentials(settings);
+        if (credentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookId))
+        {
+            try
+            {
+                await _revolutApiClient.DeleteWebhookAsync(credentials, credentials.RevolutWebhookId!, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort remote cleanup; never block clearing local secrets.
+            }
+        }
+
+        await _configService.DeleteWebhookAsync(storeId, RevolutSource.BackendId, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            RevolutApiKey = null,
+            RevolutSigningPrivateKeyPem = null,
+            RevolutWebhookSigningSecret = null,
+            RevolutWebhookId = null,
+            RevolutWebhookToken = null,
+        });
+
+        if (settings.ConfirmationBackend == RevolutSource.BackendId)
+            settings.ConfirmationBackend = "manual";
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpPost("revolut/signing-key/generate")]
+    public async Task<IActionResult> GenerateRevolutSigningKey(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var (privatePem, _) = RevolutCrypto.GenerateEd25519KeyPair();
+        var credentials = _configService.GetCredentials(settings);
+        _configService.ApplyCredentials(settings, credentials with { RevolutSigningPrivateKeyPem = privatePem });
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpPost("revolut/webhook/register")]
+    public async Task<IActionResult> RegisterRevolutWebhook(
+        string storeId, [FromBody] SepaRevolutWebhookRegisterRequest? request, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var credentials = _configService.GetCredentials(settings);
+        if (!credentials.HasRevolutApiKey)
+            return Problem(statusCode: 400, detail: "Store the Revolut API key first.");
+
+        var baseUrl = ResolvePublicWebhookBaseUrl(request?.PublicBaseUrl);
+        if (baseUrl is null)
+            return Problem(statusCode: 400,
+                detail: "A public HTTPS base URL is required to register a Revolut webhook.");
+
+        var previousWebhookId = credentials.RevolutWebhookId;
+        var token = SepaConfigService.GenerateWebhookToken();
+        var webhookUrl = $"{baseUrl}/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{token}";
+
+        RevolutWebhookSubscription subscription;
+        try
+        {
+            subscription = await _revolutApiClient.RegisterWebhookAsync(
+                credentials,
+                webhookUrl,
+                ["TransactionCreated", "TransactionStateChanged"],
+                cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
+        }
+
+        await _configService.UpsertWebhookAsync(storeId, RevolutSource.BackendId, token, subscription.Id, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            RevolutWebhookId = subscription.Id,
+            RevolutWebhookSigningSecret = subscription.SigningSecret,
+            RevolutWebhookToken = token,
+        });
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(previousWebhookId)
+            && !string.Equals(previousWebhookId, subscription.Id, StringComparison.Ordinal))
+        {
+            try
+            {
+                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort cleanup of replaced webhook subscription.
+            }
+        }
+
+        return Ok(Map(settings, baseUrl));
+    }
+
+    [HttpPost("revolut/webhook/secret")]
+    public async Task<IActionResult> SetRevolutWebhookSecret(
+        string storeId, [FromBody] SepaRevolutWebhookSecretRequest request, CancellationToken cancellationToken)
+    {
+        if (!ModelState.IsValid)
+            return ValidationProblem(ModelState);
+
+        var secret = request.SigningSecret.Trim();
+        if (secret.Length < 8)
+            return Problem(statusCode: 400, detail: "Webhook signing secret is too short.");
+
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var credentials = _configService.GetCredentials(settings);
+        var previousWebhookId = credentials.RevolutWebhookId;
+        var replacingAutoRegistered = !string.IsNullOrWhiteSpace(previousWebhookId);
+        // Rotate the URL token if replacing an auto-registered subscription so
+        // the prior subscription can no longer reach this store's endpoint.
+        var token = !replacingAutoRegistered && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
+            ? credentials.RevolutWebhookToken!
+            : SepaConfigService.GenerateWebhookToken();
+
+        await _configService.UpsertWebhookAsync(storeId, RevolutSource.BackendId, token, externalWebhookId: null, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            RevolutWebhookId = null,
+            RevolutWebhookSigningSecret = secret,
+            RevolutWebhookToken = token,
+        });
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+
+        if (replacingAutoRegistered && credentials.HasRevolutApiKey)
+        {
+            try
+            {
+                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort cleanup of replaced remote webhook.
+            }
+        }
+
+        return Ok(Map(settings));
+    }
+
+    [HttpDelete("revolut/webhook")]
+    public async Task<IActionResult> DeleteRevolutWebhook(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return NotFound();
+
+        var credentials = _configService.GetCredentials(settings);
+        if (credentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookId))
+        {
+            try
+            {
+                await _revolutApiClient.DeleteWebhookAsync(credentials, credentials.RevolutWebhookId!, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort remote cleanup.
+            }
+        }
+
+        await _configService.DeleteWebhookAsync(storeId, RevolutSource.BackendId, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            RevolutWebhookId = null,
+            RevolutWebhookSigningSecret = null,
+            RevolutWebhookToken = null,
+        });
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+
+        return Ok(Map(settings));
+    }
+
+    [HttpPost("wise/credentials")]
+    public async Task<IActionResult> SetWiseCredentials(
+        string storeId, [FromBody] SepaWiseCredentialsRequest request, CancellationToken cancellationToken)
+    {
+        if (!ModelState.IsValid)
+            return ValidationProblem(ModelState);
+
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var credentials = _configService.GetCredentials(settings);
+
+        var apiToken = credentials.WiseApiToken;
+        if (!string.IsNullOrWhiteSpace(request.ApiToken))
+        {
+            var trimmedToken = request.ApiToken.Trim();
+            if (trimmedToken.Length < 10 || trimmedToken.Any(char.IsWhiteSpace))
+                return Problem(statusCode: 400, detail: "The Wise API token format is invalid.");
+            apiToken = trimmedToken;
+        }
+
+        var scaKey = credentials.WiseScaPrivateKeyPem;
+        if (!string.IsNullOrWhiteSpace(request.ScaPrivateKeyPem))
+        {
+            try
+            {
+                _ = WiseCrypto.DerivePublicKeyPem(request.ScaPrivateKeyPem);
+                scaKey = request.ScaPrivateKeyPem.Trim();
+            }
+            catch (FormatException ex)
+            {
+                return Problem(statusCode: 400, detail: ex.Message);
+            }
+        }
+
+        var env = !string.IsNullOrWhiteSpace(request.Environment)
+            ? request.Environment.Trim().ToUpperInvariant()
+            : credentials.WiseEnvironment;
+
+        var profileId = request.ClearProfileId
+            ? null
+            : request.ProfileId ?? credentials.WiseProfileId;
+
+        if (string.IsNullOrWhiteSpace(apiToken))
+            return Problem(statusCode: 400, detail: "A Wise API token is required.");
+
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            WiseApiToken = apiToken,
+            WiseEnvironment = env,
+            WiseProfileId = profileId,
+            WiseScaPrivateKeyPem = scaKey,
+        });
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpDelete("wise/credentials")]
+    public async Task<IActionResult> ClearWiseCredentials(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return NotFound();
+
+        var credentials = _configService.GetCredentials(settings);
+        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
+
+        await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            WiseApiToken = null,
+            WiseProfileId = null,
+            WiseScaPrivateKeyPem = null,
+            WiseWebhookId = null,
+            WiseWebhookToken = null,
+            WiseWebhookPublicKeyPem = null,
+        });
+
+        if (settings.ConfirmationBackend == WiseSource.BackendId)
+            settings.ConfirmationBackend = "manual";
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpPost("wise/sca-key/generate")]
+    public async Task<IActionResult> GenerateWiseScaKey(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var (privatePem, _) = WiseCrypto.GenerateRsaKeyPair();
+        var credentials = _configService.GetCredentials(settings);
+        _configService.ApplyCredentials(settings, credentials with { WiseScaPrivateKeyPem = privatePem });
+
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpDelete("wise/sca-key")]
+    public async Task<IActionResult> ClearWiseScaKey(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return NotFound();
+
+        var credentials = _configService.GetCredentials(settings);
+        _configService.ApplyCredentials(settings, credentials with { WiseScaPrivateKeyPem = null });
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        return Ok(Map(settings));
+    }
+
+    [HttpPost("wise/webhook/register")]
+    public async Task<IActionResult> RegisterWiseWebhook(
+        string storeId, [FromBody] SepaWiseWebhookRegisterRequest? request, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return Problem(statusCode: 400, detail: "Save the settings first (PUT settings).");
+
+        var credentials = _configService.GetCredentials(settings);
+        if (!credentials.HasWiseApiToken)
+            return Problem(statusCode: 400, detail: "Store the Wise API token first.");
+
+        var baseUrl = ResolvePublicWebhookBaseUrl(request?.PublicBaseUrl);
+        if (baseUrl is null)
+            return Problem(statusCode: 400,
+                detail: "A public HTTPS base URL is required to register a Wise webhook.");
+
+        WiseProfileContext? profileContext;
+        try
+        {
+            profileContext = await _wiseAccountDirectory.ResolveProfileContextAsync(
+                storeId, credentials, settings.Iban, forceRefresh: true, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return Problem(statusCode: 502, detail: $"Could not resolve Wise profile: {ex.Message}");
+        }
+
+        if (profileContext is null)
+            return Problem(statusCode: 400, detail: "Could not find a Wise profile for this API token.");
+
+        var previousProfileId = credentials.WiseProfileId;
+        var previousWebhookId = credentials.WiseWebhookId;
+        var previousWebhookToken = credentials.WiseWebhookToken;
+        var token = SepaConfigService.GenerateWebhookToken();
+        var webhookUrl = $"{baseUrl}/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{token}";
+
+        // Persist the lookup token BEFORE calling Wise because Wise immediately
+        // sends a signed X-Test-Notification: true probe to webhookUrl during
+        // subscription creation. Roll back cleanly (with CancellationToken.None)
+        // if registration fails or the caller cancels mid-flight.
+        await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, token, externalWebhookId: null, cancellationToken);
+
+        WiseWebhookSubscription subscription;
+        try
+        {
+            subscription = await _wiseApiClient.CreateWebhookSubscriptionAsync(
+                credentials, profileContext.ProfileId, webhookUrl, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            if (!string.IsNullOrWhiteSpace(previousWebhookToken))
+                await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, previousWebhookToken!, previousWebhookId, CancellationToken.None);
+            else
+                await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, CancellationToken.None);
+
+            return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
+        }
+
+        await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            WiseProfileId = profileContext.ProfileId,
+            WiseWebhookId = subscription.Id,
+            WiseWebhookToken = token,
+        });
+        await _configService.SaveSettingsAsync(settings, CancellationToken.None);
+
+        if (!string.IsNullOrWhiteSpace(previousWebhookId)
+            && !string.Equals(previousWebhookId, subscription.Id, StringComparison.Ordinal))
+        {
+            try
+            {
+                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                    credentials, previousProfileId ?? profileContext.ProfileId, previousWebhookId!, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort cleanup of replaced subscription.
+            }
+        }
+
+        return Ok(Map(settings, baseUrl));
+    }
+
+    [HttpDelete("wise/webhook")]
+    public async Task<IActionResult> DeleteWiseWebhook(string storeId, CancellationToken cancellationToken)
+    {
+        var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
+        if (settings is null)
+            return NotFound();
+
+        var credentials = _configService.GetCredentials(settings);
+        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
+
+        await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, cancellationToken);
+        _configService.ApplyCredentials(settings, credentials with
+        {
+            WiseWebhookId = null,
+            WiseWebhookToken = null,
+        });
+        await _configService.SaveSettingsAsync(settings, cancellationToken);
+
+        return Ok(Map(settings));
+    }
+
+    private async Task TryDeleteRemoteWiseWebhookAsync(
+        string storeId, string? storeIban, SepaBackendCredentials credentials, CancellationToken cancellationToken)
+    {
+        if (!credentials.HasWiseApiToken || string.IsNullOrWhiteSpace(credentials.WiseWebhookId))
+            return;
+
+        try
+        {
+            var profileId = credentials.WiseProfileId;
+            if (profileId is not > 0)
+            {
+                var ctx = await _wiseAccountDirectory.ResolveProfileContextAsync(
+                    storeId, credentials, storeIban, forceRefresh: false, cancellationToken);
+                profileId = ctx?.ProfileId;
+            }
+            if (profileId is > 0)
+            {
+                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                    credentials, profileId.Value, credentials.WiseWebhookId!, cancellationToken);
+            }
+        }
+        catch
+        {
+            // Best-effort remote cleanup; never block clearing local secrets.
+        }
     }
 
     [HttpPost("test")]
@@ -374,12 +919,54 @@ public class SepaApiController : ControllerBase
         };
     }
 
-    private SepaSettingsData Map(SepaStoreSettings? settings)
+    private SepaSettingsData Map(SepaStoreSettings? settings, string? explicitPublicBaseUrl = null)
     {
+        var supportedBackends = OrderedBackends();
         if (settings is null)
-            return new SepaSettingsData { Configured = false };
+            return new SepaSettingsData { Configured = false, SupportedBackends = supportedBackends };
 
         var credentials = _configService.GetCredentials(settings);
+        string? publicKeyPem = null;
+        if (credentials.HasRevolutSigningKey)
+        {
+            try
+            {
+                publicKeyPem = RevolutCrypto.DerivePublicKeyPem(credentials.RevolutSigningPrivateKeyPem!);
+            }
+            catch (FormatException)
+            {
+                publicKeyPem = null;
+            }
+        }
+
+        var webhookPath = !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
+            ? $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{credentials.RevolutWebhookToken}"
+            : null;
+        var resolvedBase = ResolvePublicWebhookBaseUrl(explicitPublicBaseUrl);
+        var webhookUrl = webhookPath is not null && resolvedBase is not null
+            ? resolvedBase + webhookPath
+            : null;
+
+        string? wiseScaPublicKeyPem = null;
+        if (credentials.HasWiseScaKey)
+        {
+            try
+            {
+                wiseScaPublicKeyPem = WiseCrypto.DerivePublicKeyPem(credentials.WiseScaPrivateKeyPem!);
+            }
+            catch (FormatException)
+            {
+                wiseScaPublicKeyPem = null;
+            }
+        }
+
+        var wiseWebhookPath = !string.IsNullOrWhiteSpace(credentials.WiseWebhookToken)
+            ? $"/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{credentials.WiseWebhookToken}"
+            : null;
+        var wiseWebhookUrl = wiseWebhookPath is not null && resolvedBase is not null
+            ? resolvedBase + wiseWebhookPath
+            : null;
+
         return new SepaSettingsData
         {
             Configured = true,
@@ -390,15 +977,126 @@ public class SepaApiController : ControllerBase
             Bic = settings.Bic,
             Message = settings.Message,
             ConfirmationBackend = settings.ConfirmationBackend,
+            SupportedBackends = supportedBackends,
             SkQrVariant = settings.SkQrVariant,
             AmountTolerance = settings.AmountTolerance,
             NopEnvironment = credentials.NopEnvironment,
             NopCertSet = credentials.HasNopCertificate,
             FioTokenSet = credentials.HasFioToken,
+            RevolutEnvironment = credentials.RevolutEnvironment,
+            RevolutApiKeySet = credentials.HasRevolutApiKey,
+            RevolutSigningKeySet = credentials.HasRevolutSigningKey,
+            RevolutPublicKeyPem = publicKeyPem,
+            RevolutWebhookRegistered = credentials.HasRevolutWebhookSecret && webhookPath is not null,
+            RevolutWebhookPath = webhookPath,
+            RevolutWebhookUrl = webhookUrl,
+            WiseEnvironment = credentials.WiseEnvironment,
+            WiseApiTokenSet = credentials.HasWiseApiToken,
+            WiseProfileId = credentials.WiseProfileId,
+            WiseScaKeySet = credentials.HasWiseScaKey,
+            WiseScaPublicKeyPem = wiseScaPublicKeyPem,
+            WiseWebhookRegistered = !string.IsNullOrWhiteSpace(credentials.WiseWebhookId) && wiseWebhookPath is not null,
+            WiseWebhookPath = wiseWebhookPath,
+            WiseWebhookUrl = wiseWebhookUrl,
             CheckoutConfirmEnabled = settings.CheckoutConfirmEnabled,
             NopVatsk = settings.NopVatsk,
             NopPokladnica = settings.NopPokladnica,
         };
+    }
+
+    private string[] OrderedBackends()
+    {
+        string[] preferred = ["manual", "fio", "revolut", "wise", "nop-mqtt", "nop-rest"];
+        var ordered = new List<string>();
+        foreach (var id in preferred)
+        {
+            if (_confirmationSources.ContainsKey(id))
+                ordered.Add(id);
+        }
+        foreach (var id in _confirmationSources.Keys)
+        {
+            if (!ordered.Contains(id, StringComparer.OrdinalIgnoreCase))
+                ordered.Add(id);
+        }
+        return ordered.ToArray();
+    }
+
+    internal string? ResolvePublicWebhookBaseUrl(string? explicitBaseUrl)
+    {
+        var candidate = !string.IsNullOrWhiteSpace(explicitBaseUrl)
+            ? explicitBaseUrl.Trim()
+            : Request is not null && string.Equals(Request.Scheme, "https", StringComparison.OrdinalIgnoreCase) && Request.Host.HasValue
+                // PathBase carries BTCPay's configured rootpath (empty when root-hosted).
+                ? $"https://{Request.Host.Value}{Request.PathBase.Value}"
+                : null;
+
+        return ValidatePublicHttpsBaseUrl(candidate);
+    }
+
+    internal static string? ValidatePublicHttpsBaseUrl(string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+            return null;
+
+        if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri))
+            return null;
+
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            return null;
+
+        var host = uri.Host.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(host)
+            || host == "localhost"
+            || host.EndsWith(".localhost", StringComparison.Ordinal)
+            || host.EndsWith(".local", StringComparison.Ordinal)
+            || host.EndsWith(".localdomain", StringComparison.Ordinal)
+            || host.EndsWith(".internal", StringComparison.Ordinal)
+            || !host.Contains('.'))
+            return null;
+
+        if (System.Net.IPAddress.TryParse(host, out var ip) && IsNonPublicAddress(ip))
+            return null;
+
+        var builder = new UriBuilder(uri.Scheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port, uri.AbsolutePath.TrimEnd('/'));
+        return builder.Uri.AbsoluteUri.TrimEnd('/');
+    }
+
+    private static bool IsNonPublicAddress(System.Net.IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
+
+        if (System.Net.IPAddress.IsLoopback(ip)
+            || ip.Equals(System.Net.IPAddress.Any)
+            || ip.Equals(System.Net.IPAddress.IPv6Any)
+            || ip.Equals(System.Net.IPAddress.IPv6None)
+            || ip.IsIPv6LinkLocal
+            || ip.IsIPv6SiteLocal
+            || ip.IsIPv6UniqueLocal
+            || ip.IsIPv6Multicast)
+            return true;
+
+        var bytes = ip.GetAddressBytes();
+        if (bytes.Length == 4)
+        {
+            return bytes[0] == 0
+                   || bytes[0] == 10
+                   || bytes[0] == 127
+                   || bytes[0] >= 224
+                   || (bytes[0] == 169 && bytes[1] == 254)
+                   || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+                   || (bytes[0] == 192 && bytes[1] == 168)
+                   || (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127)
+                   || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2)
+                   || (bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100)
+                   || (bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113)
+                   || (bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19));
+        }
+
+        return false;
     }
 
     private async Task SyncPaymentMethodConfigAsync(StoreData store, bool enabled)

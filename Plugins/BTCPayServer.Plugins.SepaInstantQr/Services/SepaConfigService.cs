@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.SepaInstantQr.Data;
@@ -144,4 +145,97 @@ public class SepaConfigService
     /// <summary>Encrypts and stores the credentials blob on the settings entity (caller saves).</summary>
     public void ApplyCredentials(SepaStoreSettings settings, SepaBackendCredentials credentials)
         => settings.EncryptedCredentialsJson = ProtectCredentials(credentials.ToJson());
+
+    /// <summary>Generates a 256-bit cryptographically random URL-safe webhook token.</summary>
+    public static string GenerateWebhookToken()
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
+        return Convert.ToBase64String(bytes)
+            .Replace('+', '-')
+            .Replace('/', '_')
+            .TrimEnd('=');
+    }
+
+    public static string HashWebhookToken(string rawToken)
+        => Convert.ToHexStringLower(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(rawToken)));
+
+    public async Task<string?> FindWebhookOwnerAsync(
+        string backend, string rawToken, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(backend) || string.IsNullOrWhiteSpace(rawToken))
+            return null;
+
+        var normalizedBackend = backend.Trim().ToLowerInvariant();
+        var tokenHash = HashWebhookToken(rawToken);
+        try
+        {
+            await using var ctx = _dbContextFactory.CreateContext();
+            return await ctx.SepaStoreWebhooks
+                .AsNoTracking()
+                .Where(w => w.Backend == normalizedBackend && w.TokenHash == tokenHash)
+                .Select(w => w.StoreId)
+                .FirstOrDefaultAsync(cancellationToken);
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            return null;
+        }
+    }
+
+    public async Task UpsertWebhookAsync(
+        string storeId,
+        string backend,
+        string rawToken,
+        string? externalWebhookId,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedBackend = backend.Trim().ToLowerInvariant();
+        var tokenHash = HashWebhookToken(rawToken);
+
+        await using var ctx = _dbContextFactory.CreateContext();
+        var existing = await ctx.SepaStoreWebhooks
+            .FirstOrDefaultAsync(w => w.StoreId == storeId && w.Backend == normalizedBackend, cancellationToken);
+        if (existing is null)
+        {
+            await ctx.SepaStoreWebhooks.AddAsync(new SepaStoreWebhook
+            {
+                StoreId = storeId,
+                Backend = normalizedBackend,
+                TokenHash = tokenHash,
+                ExternalWebhookId = externalWebhookId,
+                CreatedAt = DateTimeOffset.UtcNow,
+            }, cancellationToken);
+        }
+        else
+        {
+            existing.TokenHash = tokenHash;
+            existing.ExternalWebhookId = externalWebhookId;
+            existing.UpdatedAt = DateTimeOffset.UtcNow;
+        }
+
+        await ctx.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task DeleteWebhookAsync(
+        string storeId, string backend, CancellationToken cancellationToken = default)
+    {
+        var normalizedBackend = backend.Trim().ToLowerInvariant();
+        try
+        {
+            await using var ctx = _dbContextFactory.CreateContext();
+            var existing = await ctx.SepaStoreWebhooks
+                .FirstOrDefaultAsync(w => w.StoreId == storeId && w.Backend == normalizedBackend, cancellationToken);
+            if (existing is not null)
+            {
+                ctx.SepaStoreWebhooks.Remove(existing);
+                await ctx.SaveChangesAsync(cancellationToken);
+            }
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // Table not created yet - nothing to delete.
+        }
+    }
 }
