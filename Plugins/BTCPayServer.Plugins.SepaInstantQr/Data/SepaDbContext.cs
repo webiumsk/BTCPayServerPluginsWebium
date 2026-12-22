@@ -22,6 +22,9 @@ public class SepaDbContext : DbContext
         modelBuilder.Entity<SepaStoreSettings>(entity =>
         {
             entity.Property(e => e.AmountTolerance).HasPrecision(18, 2);
+            // Every save moves UpdatedAt on, and an update only applies to the
+            // row as its writer read it (see SepaConfigService.StageSettingsAsync).
+            entity.Property(e => e.UpdatedAt).IsConcurrencyToken();
             entity.HasIndex(e => e.FioTokenFingerprint).IsUnique()
                 .HasFilter("\"FioTokenFingerprint\" IS NOT NULL");
         });

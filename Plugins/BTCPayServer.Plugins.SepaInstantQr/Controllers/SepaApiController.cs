@@ -458,13 +458,13 @@ public class SepaApiController : ControllerBase
             await _configService.SaveSettingsWithWebhookAsync(
                 settings, RevolutSource.BackendId, token, subscription.Id, CancellationToken.None);
         }
-        catch (Exception)
+        catch (Exception saveFailure)
         {
             // A save that reports a failure may still have committed. Ask the
             // database which generation it holds before touching the provider:
             // withdrawing a subscription the store has recorded would leave it
             // with a webhook that never delivers.
-            switch (await IsRevolutWebhookRecordedAsync(storeId, subscription.Id))
+            switch (await IsWebhookRecordedAsync(storeId, stored => stored.RevolutWebhookId, subscription.Id))
             {
                 case true:
                     // Recorded after all - carry on as the success it is.
@@ -478,6 +478,11 @@ public class SepaApiController : ControllerBase
                     {
                         // The unsaved subscription points at a token that routes nowhere.
                     }
+
+                    // Refused because another writer changed the settings: what
+                    // is saved now is that writer's, not "the previous setup".
+                    if (saveFailure is DbUpdateConcurrencyException)
+                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Revolut"));
 
                     return Problem(statusCode: 500,
                         detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
@@ -536,21 +541,31 @@ public class SepaApiController : ControllerBase
         // The URL to record is the one registered at Revolut. A client that
         // states it is taken at its word when it is this store's URL on an
         // approved address; otherwise it is the URL on display for this token.
+        var webhookPath = RevolutWebhookPath(token);
+        var approvedBaseUrls = _webhookDestinations.Approved();
+        var displayedBaseUrl = SepaWebhookDestinations.DisplayedBaseUrl(approvedBaseUrls, Request);
         string? recordedUrl;
         if (!string.IsNullOrWhiteSpace(request.WebhookUrl))
         {
-            recordedUrl = SepaWebhookDestinations.MatchWebhookUrl(
-                _webhookDestinations.Approved(),
-                $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{token}",
-                request.WebhookUrl);
+            recordedUrl = SepaWebhookDestinations.MatchWebhookUrl(approvedBaseUrls, webhookPath, request.WebhookUrl);
             if (recordedUrl is null)
                 return Problem(statusCode: 400,
                     detail: "webhookUrl is not this store's Revolut webhook URL on an approved address of this server. Read revolutWebhookUrl from the settings and register that URL.");
         }
         else
         {
-            recordedUrl = RevolutWebhookReadbackUrl(
-                credentials with { RevolutWebhookToken = token }, DisplayedWebhookBaseUrl());
+            recordedUrl = RevolutWebhookReadbackUrl(credentials with { RevolutWebhookToken = token }, displayedBaseUrl);
+            // A secret is saved only for a URL on an approved address. With
+            // nothing approved there is none. And the URL on record may sit on
+            // an address the operator has since withdrawn: it still says where
+            // the old subscription delivers, but the client has to register
+            // the URL on an approved address and say that it did.
+            if (SepaWebhookDestinations.MatchWebhookUrl(approvedBaseUrls, webhookPath, recordedUrl) is null)
+            {
+                return Problem(statusCode: 400, detail: displayedBaseUrl is null
+                    ? MissingBaseUrlDetail
+                    : $"The webhook URL on record for this store is on an address this server no longer approves for webhooks. Register {displayedBaseUrl + webhookPath} in Revolut Business and send it as webhookUrl with the signing secret.");
+            }
         }
 
         _configService.ApplyCredentials(settings, credentials with
@@ -841,14 +856,18 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
-            await RestorePreviousRegistrationAsync();
+            // The lookup first: it never throws, while putting the previous
+            // registration back is refused when another writer has changed
+            // the settings in the meantime.
             await TryWithdrawUnrecordedWiseWebhookAsync(ex, credentials, profileContext.ProfileId, webhookUrl);
+            await RestorePreviousRegistrationAsync();
             return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
         }
 
         // Record the subscription ID on the route and in the credentials
-        // together. If that fails, withdraw the new subscription and put the
-        // previous registration back.
+        // together. If that fails and the database confirms nothing was
+        // recorded, withdraw the new subscription and put the previous
+        // registration back.
         try
         {
             _configService.ApplyCredentials(settings, pendingCredentials with
@@ -860,26 +879,86 @@ public class SepaApiController : ControllerBase
             await _configService.SaveSettingsWithWebhookAsync(
                 settings, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
         }
-        catch (Exception)
+        catch (Exception saveFailure)
         {
-            try
+            // A save that reports a failure may still have committed. Ask the
+            // database which generation it holds before touching Wise:
+            // withdrawing a subscription the store has recorded would leave it
+            // naming a webhook that never delivers.
+            switch (await IsWebhookRecordedAsync(storeId, stored => stored.WiseWebhookId, subscription.Id))
             {
-                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
-                    credentials, profileContext.ProfileId, subscription.Id, CancellationToken.None);
-            }
-            catch
-            {
-                // The route is put back below, so the unsaved subscription cannot reach the store.
-            }
+                case true:
+                    // Recorded after all - carry on as the success it is.
+                    break;
+                case false:
+                    try
+                    {
+                        await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                            credentials, profileContext.ProfileId, subscription.Id, CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // The route is put back below, so the unsaved subscription cannot reach the store.
+                    }
 
-            await RestorePreviousRegistrationAsync();
-            return Problem(statusCode: 500,
-                detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                    // Refused because another writer changed the settings: what
+                    // is saved now is that writer's, and nothing is put back
+                    // over it.
+                    if (saveFailure is DbUpdateConcurrencyException)
+                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise"));
+
+                    try
+                    {
+                        await RestorePreviousRegistrationAsync();
+                    }
+                    catch (Exception)
+                    {
+                        // This save, too, may have committed although it
+                        // reported a failure, so the answer names the state
+                        // the database holds: the previous registration, the
+                        // state written before the create call (its URL token
+                        // and no subscription ID - it names nothing that was
+                        // withdrawn), or whatever another writer has saved.
+                        SepaBackendCredentials storedNow;
+                        try
+                        {
+                            var stored = await _configService.GetSettingsAsync(storeId, CancellationToken.None);
+                            storedNow = stored is null ? new SepaBackendCredentials() : _configService.GetCredentials(stored);
+                        }
+                        catch
+                        {
+                            return Problem(statusCode: 500,
+                                detail: "Wise accepted the webhook, but it could not be saved, and whether the previous webhook setup was put back could not be confirmed. Read the settings again: if no webhook is shown as registered, register it again.");
+                        }
+
+                        var restored = SameValue(storedNow.WiseWebhookToken, previousWebhookToken)
+                                       && SameValue(storedNow.WiseWebhookId, previousWebhookId);
+                        if (!restored)
+                        {
+                            return SameValue(storedNow.WiseWebhookToken, token) && SameValue(storedNow.WiseWebhookId, null)
+                                ? Problem(statusCode: 500,
+                                    detail: "Wise accepted the webhook, but it could not be saved, and the previous webhook setup could not be put back. The store now has no Wise webhook registered (polling carries on); register it again.")
+                                : Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise"));
+                        }
+                    }
+
+                    return Problem(statusCode: 500,
+                        detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                default:
+                    // Neither generation can be confirmed, so nothing is
+                    // withdrawn and nothing is put back: the database holds
+                    // either the new registration or the new URL token without
+                    // a subscription ID, and both go with a subscription that
+                    // still exists at Wise.
+                    return Problem(statusCode: 500,
+                        detail: "Wise accepted the webhook, but the save could not be confirmed. Read the settings again: if the webhook is not shown as registered, register it again and remove the unused subscription in Wise.");
+            }
         }
 
         // Puts back the credentials and the route as they were before this
         // request, in one transaction. Runs inside the store's write gate, so
-        // no other writer can have changed either in between.
+        // no other writer in this process can have changed either in between;
+        // had a writer in another process done so, this save is refused.
         async Task RestorePreviousRegistrationAsync()
         {
             _configService.ApplyCredentials(settings, credentials);
@@ -1250,23 +1329,30 @@ public class SepaApiController : ControllerBase
     }
 
     /// <summary>
-    /// Whether the store's saved credentials name this Revolut subscription;
+    /// Whether the store's saved credentials name this provider subscription;
     /// null when the database cannot be read. Called inside the store's write
-    /// gate, so no other writer changes the answer.
+    /// gate, so no other writer in this process changes the answer.
     /// </summary>
-    private async Task<bool?> IsRevolutWebhookRecordedAsync(string storeId, string webhookId)
+    private async Task<bool?> IsWebhookRecordedAsync(
+        string storeId, Func<SepaBackendCredentials, string?> recordedId, string webhookId)
     {
         try
         {
             var stored = await _configService.GetSettingsAsync(storeId, CancellationToken.None);
             return stored is not null
-                   && string.Equals(_configService.GetCredentials(stored).RevolutWebhookId, webhookId, StringComparison.Ordinal);
+                   && string.Equals(recordedId(_configService.GetCredentials(stored)), webhookId, StringComparison.Ordinal);
         }
         catch
         {
             return null;
         }
     }
+
+    private static bool SameValue(string? left, string? right)
+        => string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.Ordinal);
+
+    private static string OvertakenRegistrationDetail(string provider)
+        => $"{provider} accepted the webhook, but the settings of this store were changed by another request in the meantime. The webhook from this request was not saved and has been withdrawn. Read the settings again and register it again if it is still needed.";
 
     private const string MissingBaseUrlDetail =
         "No public HTTPS address of this server is approved for webhooks. Set the Base URL in Server Settings > Branding.";
@@ -1298,11 +1384,14 @@ public class SepaApiController : ControllerBase
         return displayedBaseUrl is null ? null : displayedBaseUrl + webhookPath;
     }
 
+    internal static string RevolutWebhookPath(string token)
+        => $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{token}";
+
     internal static string? RevolutWebhookReadbackUrl(SepaBackendCredentials credentials, string? displayedBaseUrl)
         => WebhookReadbackUrl(
             string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
                 ? null
-                : $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{credentials.RevolutWebhookToken}",
+                : RevolutWebhookPath(credentials.RevolutWebhookToken),
             credentials.HasRevolutWebhookSecret, credentials.RevolutWebhookUrl, displayedBaseUrl);
 
     internal static string? WiseWebhookReadbackUrl(SepaBackendCredentials credentials, string? displayedBaseUrl)

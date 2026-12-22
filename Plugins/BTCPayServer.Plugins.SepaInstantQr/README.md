@@ -261,12 +261,23 @@ not count, because the caller chooses it. Only the form of an address is
 checked (HTTPS, no local name, no private IP literal); that it really leads to
 this server from the internet is for the operator to verify. With nothing
 approved no webhook URL is reported at all, so nobody is told to register one
-by hand either. A client that registers the URL at Revolut itself passes it as
+by hand either, and a manual signing secret is refused. A client that registers the URL at Revolut itself passes it as
 `webhookUrl` with the signing secret; it is accepted only as this store's
 webhook URL on an approved address.
 `revolutWebhookUrl` / `wiseWebhookUrl` in the settings report the URL that was
 given to the provider at registration, also when the Base URL or the address of
-the current request has changed since.
+the current request has changed since. That says where an existing
+subscription delivers; it is not an invitation to register an address the
+operator has withdrawn. When the reported Revolut URL is no longer on an
+approved address, `POST /revolut/webhook/secret` without `webhookUrl` is
+refused with 400 and names the URL to register instead, and the settings page
+shows that URL as the one to register.
+
+Settings writes of one store run one at a time inside a BTCPay process. Should
+a second process work on the same database, a save only applies to the
+settings as its writer read them: the write that lost is refused with 409
+(an error message on the settings page) instead of overwriting or withdrawing
+what the other one set up.
 
 ## Development
 

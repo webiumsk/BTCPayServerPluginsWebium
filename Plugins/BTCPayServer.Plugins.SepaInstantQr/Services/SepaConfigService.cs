@@ -25,7 +25,7 @@ public class SepaConfigService
         _protector = dataProtectionProvider.CreateProtector(ProtectorPurpose);
     }
 
-    public async Task<SepaStoreSettings?> GetSettingsAsync(string storeId, CancellationToken cancellationToken = default)
+    public virtual async Task<SepaStoreSettings?> GetSettingsAsync(string storeId, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -51,10 +51,13 @@ public class SepaConfigService
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> StoreWriteGates = new();
 
     /// <summary>
-    /// Serializes settings/credential writers of one store. Every writer reads
-    /// the settings row, changes a copy and saves it back, so two of them
-    /// running at once would overwrite each other's credentials or webhook
-    /// state. Dispose the returned handle to let the next writer in.
+    /// Serializes settings/credential writers of one store in this process.
+    /// Every writer reads the settings row, changes a copy and saves it back,
+    /// so two of them running at once would overwrite each other's credentials
+    /// or webhook state. Dispose the returned handle to let the next writer in.
+    /// A writer in another process on the same database does not pass through
+    /// this gate; its save, or this one's, is refused by the version check in
+    /// <see cref="StageSettingsAsync"/> instead of overwriting the other.
     /// </summary>
     public static async Task<IDisposable> EnterStoreWriteAsync(string storeId, CancellationToken cancellationToken = default)
     {
@@ -73,15 +76,18 @@ public class SepaConfigService
     public async Task SaveSettingsAsync(SepaStoreSettings settings, CancellationToken cancellationToken = default)
     {
         await using var ctx = _dbContextFactory.CreateContext();
-        await StageSettingsAsync(ctx, settings, cancellationToken);
+        var savedVersion = await StageSettingsAsync(ctx, settings, cancellationToken);
         await ctx.SaveChangesAsync(cancellationToken);
+        settings.UpdatedAt = savedVersion ?? settings.UpdatedAt;
     }
 
     /// <summary>
     /// Saves the settings (with their credentials) and the webhook routing row
     /// of one backend in a single transaction, so the token a delivery is
     /// routed by and the secret it is verified with never disagree. A null
-    /// <paramref name="rawToken"/> removes the routing row.
+    /// <paramref name="rawToken"/> removes the routing row. The routing rows
+    /// are covered by the version check on the settings row they are saved
+    /// with (<see cref="StageSettingsAsync"/>).
     /// </summary>
     public Task SaveSettingsWithWebhookAsync(
         SepaStoreSettings settings,
@@ -102,7 +108,7 @@ public class SepaConfigService
         CancellationToken cancellationToken = default)
     {
         await using var ctx = _dbContextFactory.CreateContext();
-        await StageSettingsAsync(ctx, settings, cancellationToken);
+        var savedVersion = await StageSettingsAsync(ctx, settings, cancellationToken);
 
         foreach (var route in routes)
         {
@@ -135,19 +141,39 @@ public class SepaConfigService
 
         // One SaveChanges = one database transaction for all rows.
         await ctx.SaveChangesAsync(cancellationToken);
+        settings.UpdatedAt = savedVersion ?? settings.UpdatedAt;
     }
 
-    private static async Task StageSettingsAsync(
+    /// <summary>
+    /// Stages the settings row for the save. An existing row is updated only
+    /// as the caller read it: <see cref="SepaStoreSettings.UpdatedAt"/> is the
+    /// row's version (a concurrency token), every save moves it on, and the
+    /// UPDATE carries the version on <paramref name="settings"/> in its WHERE
+    /// clause. When another writer - a second BTCPay process on the same
+    /// database - has saved the row in between, SaveChanges throws
+    /// <see cref="DbUpdateConcurrencyException"/> and nothing of this save is
+    /// written, routing rows included. A new row gets a version as well, so a
+    /// second first-time writer that also found no row does not save over it.
+    /// Returns the version this save gives an existing row (null for a new
+    /// one, which carries it already); the caller puts it on
+    /// <paramref name="settings"/> once the save went through, so the same
+    /// object can be saved again.
+    /// </summary>
+    private static async Task<DateTimeOffset?> StageSettingsAsync(
         SepaDbContext ctx, SepaStoreSettings settings, CancellationToken cancellationToken)
     {
         var existing = await ctx.SepaStoreSettings.FindAsync([settings.StoreId], cancellationToken);
         if (existing is null)
         {
             settings.CreatedAt = DateTimeOffset.UtcNow;
+            settings.UpdatedAt = NextVersion(null, settings.CreatedAt);
             await ctx.SepaStoreSettings.AddAsync(settings, cancellationToken);
+            return null;
         }
         else
         {
+            var readVersion = settings.UpdatedAt;
+            ctx.Entry(existing).Property(e => e.UpdatedAt).OriginalValue = readVersion;
             existing.Enabled = settings.Enabled;
             existing.CountryProfile = settings.CountryProfile;
             existing.Iban = settings.Iban;
@@ -165,8 +191,22 @@ public class SepaConfigService
             existing.NopPokladnica = settings.NopPokladnica;
             if (settings.EncryptedCredentialsJson is not null)
                 existing.EncryptedCredentialsJson = settings.EncryptedCredentialsJson;
-            existing.UpdatedAt = DateTimeOffset.UtcNow;
+            existing.UpdatedAt = NextVersion(readVersion, DateTimeOffset.UtcNow);
+            return existing.UpdatedAt;
         }
+    }
+
+    /// <summary>
+    /// The version a save gives the settings row: the time of the save in the
+    /// precision PostgreSQL keeps (microseconds), and always later than the
+    /// version that was read, so a version never comes round again - whatever
+    /// the clocks of two processes say.
+    /// </summary>
+    internal static DateTimeOffset NextVersion(DateTimeOffset? readVersion, DateTimeOffset now)
+    {
+        const long ticksPerMicrosecond = 10;
+        var next = new DateTimeOffset(now.UtcTicks - now.UtcTicks % ticksPerMicrosecond, TimeSpan.Zero);
+        return readVersion is { } read && next <= read ? read.AddTicks(ticksPerMicrosecond) : next;
     }
 
     /// <summary>Encrypts a credentials JSON blob at rest (never logged).</summary>

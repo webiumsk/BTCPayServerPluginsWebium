@@ -71,7 +71,13 @@ public class SepaSettingsViewModel : IValidatableObject
     public bool RevolutSigningKeySet { get; set; }
     public string? RevolutPublicKeyPem { get; set; }
     public bool RevolutWebhookRegistered { get; set; }
+    /// <summary>The URL to register by hand; always on an address the server approves now.</summary>
     public string? RevolutWebhookUrl { get; set; }
+    /// <summary>
+    /// Where the webhook that is set up delivers, when that address is no
+    /// longer approved. Display only - never a URL to register.
+    /// </summary>
+    public string? RevolutWebhookUnapprovedUrl { get; set; }
 
     // ── Wise Business / Platform (write-only secrets; never rendered back) ──
     [RegularExpression("SANDBOX|PROD")]

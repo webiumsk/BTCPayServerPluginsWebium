@@ -355,6 +355,23 @@ public class RevolutSourceTests
     }
 
     [Theory]
+    // Nothing on record yet, or a record on an approved address: that URL.
+    [InlineData("https://satflux.org/hooks/tok", "https://pay.example.org", "https://satflux.org/hooks/tok")]
+    [InlineData("https://pay.example.org/hooks/tok", "https://pay.example.org", "https://pay.example.org/hooks/tok")]
+    // A record on an address the operator has withdrawn is not handed out again.
+    [InlineData("https://withdrawn.example.org/hooks/tok", "https://pay.example.org", "https://pay.example.org/hooks/tok")]
+    [InlineData("https://withdrawn.example.org/hooks/tok", "https://satflux.org", "https://satflux.org/hooks/tok")]
+    [InlineData(null, "https://pay.example.org", "https://pay.example.org/hooks/tok")]
+    // With no address to show there is nothing to register.
+    [InlineData("https://withdrawn.example.org/hooks/tok", null, null)]
+    public void The_url_to_register_by_hand_is_always_on_an_approved_address(
+        string? readbackUrl, string? displayedBase, string? expected)
+    {
+        IReadOnlyList<string> approved = displayedBase is null ? [] : ["https://pay.example.org", "https://satflux.org"];
+        Assert.Equal(expected, SepaWebhookDestinations.SetupWebhookUrl(approved, displayedBase, "/hooks/tok", readbackUrl));
+    }
+
+    [Theory]
     // A webhook that is set up: the URL recorded for it.
     [InlineData("/hooks/tok", true, "https://old.example.org/hooks/tok", "https://new.example.org", "https://old.example.org/hooks/tok")]
     // A recorded URL of an earlier token or of a retired webhook is not reported.

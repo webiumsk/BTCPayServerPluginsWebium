@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -817,6 +818,287 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.Equal(502, refused.StatusCode);
         Assert.Equal(0, listCalls);
         Assert.Single(deletedSubscriptionPaths);
+    }
+
+    [Fact]
+    public async Task RegisterWiseWebhook_ChecksTheDatabase_BeforeWithdrawingAfterAFailedSave()
+    {
+        var configService = new FaultySaveConfigService(_database.Factory);
+        const string storeId = "wise-webhook-failed-save";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Failed Save",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-failed-save-12345",
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var created = 0;
+        var deletedSubscriptionIds = new List<string>();
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Failed Save"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+                return JsonOk($"{{\"id\":\"sub-{++created}\"}}");
+            if (req.Method == HttpMethod.Delete && path.Contains("/subscriptions/"))
+            {
+                deletedSubscriptionIds.Add(path.Split('/').Last());
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        async Task<SepaBackendCredentials> StoredAsync()
+            => configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal("sub-1", (await StoredAsync()).WiseWebhookId);
+
+        // A registration saves twice: the new URL token before Wise is called,
+        // the subscription ID after. The second save committed although it
+        // reported a failure: the store has recorded sub-2, so sub-2 stays and
+        // the replaced sub-1 goes
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsAfterCommit);
+        var committed = Assert.IsType<SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None)).Value);
+        configService.Reset();
+        Assert.True(committed.WiseWebhookRegistered);
+        Assert.Equal(["sub-1"], deletedSubscriptionIds);
+        var afterCommitted = await StoredAsync();
+        Assert.Equal("sub-2", afterCommitted.WiseWebhookId);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, afterCommitted.WiseWebhookToken!));
+
+        // The second save never reached the database: sub-3 is withdrawn and
+        // sub-2 is put back, credentials and route together
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsBeforeCommit);
+        var notSaved = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        Assert.Equal(500, notSaved.StatusCode);
+        Assert.Contains("unchanged", Assert.IsType<ProblemDetails>(notSaved.Value).Detail);
+        Assert.Equal(["sub-1", "sub-3"], deletedSubscriptionIds);
+        var afterNotSaved = await StoredAsync();
+        Assert.Equal("sub-2", afterNotSaved.WiseWebhookId);
+        Assert.Equal(afterCommitted.WiseWebhookToken, afterNotSaved.WiseWebhookToken);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, afterNotSaved.WiseWebhookToken!));
+
+        // ... also when putting it back reports a failure but did commit
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsBeforeCommit, SaveOutcome.FailsAfterCommit);
+        var restoredAfterAll = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        Assert.Equal(500, restoredAfterAll.StatusCode);
+        Assert.Contains("unchanged", Assert.IsType<ProblemDetails>(restoredAfterAll.Value).Detail);
+        Assert.Equal(["sub-1", "sub-3", "sub-4"], deletedSubscriptionIds);
+        Assert.Equal("sub-2", (await StoredAsync()).WiseWebhookId);
+        Assert.Equal(afterCommitted.WiseWebhookToken, (await StoredAsync()).WiseWebhookToken);
+
+        // ... and when whether it was put back cannot be read, the answer says so
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsBeforeCommit, SaveOutcome.FailsAfterCommit);
+        configService.FailReadsAfterFailedSaves = 2;
+        var restoreUnknown = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        Assert.Equal(500, restoreUnknown.StatusCode);
+        Assert.Contains("could not be confirmed", Assert.IsType<ProblemDetails>(restoreUnknown.Value).Detail);
+        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5"], deletedSubscriptionIds);
+        Assert.Equal("sub-2", (await StoredAsync()).WiseWebhookId);
+
+        // When putting it back fails for real, the store is left with the new
+        // URL token and no subscription ID: it names nothing that was
+        // withdrawn, and says so
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsBeforeCommit, SaveOutcome.FailsBeforeCommit);
+        var notRestored = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        Assert.Equal(500, notRestored.StatusCode);
+        Assert.Contains("no Wise webhook registered", Assert.IsType<ProblemDetails>(notRestored.Value).Detail);
+        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5", "sub-6"], deletedSubscriptionIds);
+        var afterNotRestored = await StoredAsync();
+        Assert.Null(afterNotRestored.WiseWebhookId);
+        Assert.NotEqual(afterCommitted.WiseWebhookToken, afterNotRestored.WiseWebhookToken);
+        Assert.False(Assert.IsType<SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await controller.GetSettings(storeId, CancellationToken.None)).Value).WiseWebhookRegistered);
+
+        // The outcome cannot be read at all: nothing is withdrawn and nothing
+        // is put back, whichever generation the database holds
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal("sub-7", (await StoredAsync()).WiseWebhookId);
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsAfterCommit);
+        configService.FailReadsAfterFailedSaves = 1;
+        var unknown = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        Assert.Equal(500, unknown.StatusCode);
+        Assert.Contains("could not be confirmed", Assert.IsType<ProblemDetails>(unknown.Value).Detail);
+        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5", "sub-6"], deletedSubscriptionIds);
+        var afterUnknown = await StoredAsync();
+        Assert.Equal("sub-8", afterUnknown.WiseWebhookId);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, afterUnknown.WiseWebhookToken!));
+    }
+
+    [Fact]
+    public async Task RegisterWiseWebhook_OvertakenByAWriterInAnotherProcess_DoesNotOverwriteIt()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "wise-webhook-overtaken";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Overtaken",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-overtaken-12345",
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var created = 0;
+        var overtake = false;
+        var deletedSubscriptionIds = new List<string>();
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Overtaken"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+            {
+                if (overtake)
+                {
+                    // While this process waits for Wise, a BTCPay process that
+                    // does not share its write gate removes the store's webhook:
+                    // its own read of the settings, its own save.
+                    var theirs = configService.GetSettingsAsync(storeId).GetAwaiter().GetResult()!;
+                    configService.ApplyCredentials(theirs, configService.GetCredentials(theirs) with
+                    {
+                        WiseWebhookId = null,
+                        WiseWebhookToken = null,
+                    });
+                    configService.SaveSettingsWithWebhookAsync(theirs, WiseSource.BackendId, null, null)
+                        .GetAwaiter().GetResult();
+                }
+
+                return JsonOk($"{{\"id\":\"sub-{++created}\"}}");
+            }
+            if (req.Method == HttpMethod.Delete && path.Contains("/subscriptions/"))
+            {
+                deletedSubscriptionIds.Add(path.Split('/').Last());
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        var registered = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+        Assert.Equal("sub-1", registered.WiseWebhookId);
+
+        // The replacement finds the settings changed under it. It records
+        // nothing, withdraws the subscription it has just created and does not
+        // put the earlier registration back over the other writer's removal
+        overtake = true;
+        var overtaken = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal(409, overtaken.StatusCode);
+        Assert.Equal(["sub-2"], deletedSubscriptionIds);
+        var stored = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+        Assert.Null(stored.WiseWebhookId);
+        Assert.Null(stored.WiseWebhookToken);
+        Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, registered.WiseWebhookToken!));
+        await using var ctx = _database.Factory.CreateContext();
+        Assert.Empty(await ctx.SepaStoreWebhooks.Where(w => w.StoreId == storeId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task A_save_applies_only_to_the_settings_as_they_were_read()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "wise-settings-version";
+        await configService.SaveSettingsAsync(new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "As inserted",
+            ConfirmationBackend = "manual",
+        });
+
+        // Two writers that do not share a write gate (two BTCPay processes on
+        // one database) read the same settings
+        var mine = (await configService.GetSettingsAsync(storeId))!;
+        var theirs = (await configService.GetSettingsAsync(storeId))!;
+
+        theirs.Beneficiary = "Theirs";
+        await configService.SaveSettingsWithWebhookAsync(theirs, WiseSource.BackendId, "their-token", "their-subscription");
+
+        // The other one saves what it read before that: refused, and nothing of
+        // it is written - not the settings, not the webhook route
+        mine.Beneficiary = "Mine";
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(
+            () => configService.SaveSettingsWithWebhookAsync(mine, WiseSource.BackendId, "my-token", "my-subscription"));
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => configService.SaveSettingsAsync(mine));
+        Assert.Equal("Theirs", (await configService.GetSettingsAsync(storeId))!.Beneficiary);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, "their-token"));
+        Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, "my-token"));
+
+        // The writer whose save went through can save the same object again,
+        // and so can anyone who reads the settings anew
+        theirs.Beneficiary = "Theirs again";
+        await configService.SaveSettingsAsync(theirs);
+        var fresh = (await configService.GetSettingsAsync(storeId))!;
+        fresh.Beneficiary = "Fresh";
+        await configService.SaveSettingsAsync(fresh);
+        Assert.Equal("Fresh", (await configService.GetSettingsAsync(storeId))!.Beneficiary);
+
+        // Two first-time writers both found no settings: the one that comes
+        // second does not save over the row the first has just created
+        SepaStoreSettings FirstTime(string beneficiary) => new()
+        {
+            StoreId = storeId + "-new",
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = beneficiary,
+            ConfirmationBackend = "manual",
+        };
+        await configService.SaveSettingsAsync(FirstTime("First"));
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => configService.SaveSettingsAsync(FirstTime("Second")));
+        Assert.Equal("First", (await configService.GetSettingsAsync(storeId + "-new"))!.Beneficiary);
     }
 
     [Fact]

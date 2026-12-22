@@ -92,6 +92,19 @@ public sealed class SepaWebhookDestinations
     }
 
     /// <summary>
+    /// The URL to register for a new manual setup of the given webhook path.
+    /// A URL on record stays the one to use while its address is still
+    /// approved, so a new signing secret keeps its URL. Once the operator has
+    /// withdrawn that address, it is the URL on the address on display now -
+    /// or none: a record of where an old subscription delivers is not an
+    /// instruction to register there again.
+    /// </summary>
+    internal static string? SetupWebhookUrl(
+        IReadOnlyList<string> approved, string? displayedBaseUrl, string webhookPath, string? readbackUrl)
+        => MatchWebhookUrl(approved, webhookPath, readbackUrl)
+           ?? (displayedBaseUrl is null ? null : displayedBaseUrl + webhookPath);
+
+    /// <summary>
     /// A webhook URL a client says it registered at the provider: accepted
     /// (and returned in its normal form) only when it is the given webhook path
     /// on an approved address.

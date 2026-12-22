@@ -219,6 +219,7 @@ public class UISepaController : Controller
     {
         var page = await BuildPageModelAsync(storeId);
         submitted.RevolutWebhookUrl = page.Settings.RevolutWebhookUrl;
+        submitted.RevolutWebhookUnapprovedUrl = page.Settings.RevolutWebhookUnapprovedUrl;
         submitted.WiseWebhookUrl = page.Settings.WiseWebhookUrl;
         page.Settings = submitted;
         return View(page);
@@ -350,9 +351,13 @@ public class UISepaController : Controller
             // after the save; its deliveries no longer verify against the new secret.
             if (string.IsNullOrWhiteSpace(webhookToken))
                 webhookToken = SepaConfigService.GenerateWebhookToken();
-            // The URL on display for this token is the one the merchant registers.
-            webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(
-                credentials with { RevolutWebhookToken = webhookToken }, _webhookDestinations.Displayed(Request));
+            // The URL on display for this token is the one the merchant registers:
+            // always on an address the operator approves now (see RevolutSetupUrl).
+            webhookUrl = RevolutSetupUrl(credentials with { RevolutWebhookToken = webhookToken }, out _);
+            // Without an approved address there is no URL the merchant can have
+            // registered: nothing is saved and nothing set up before is replaced.
+            if (webhookUrl is null)
+                return ("A webhook signing secret cannot be saved: this server has no public HTTPS address approved for webhooks. Set the Base URL in Server Settings > Branding.", null, null);
             // The merchant registered what the page showed when it was loaded. If
             // the server's address was changed in between, that is another URL:
             // nothing is saved, the reloaded page shows the current one.
@@ -436,6 +441,31 @@ public class UISepaController : Controller
         }
 
         return (null, route, remoteCleanup);
+    }
+
+    /// <summary>
+    /// The Revolut webhook URL the page tells the merchant to register, and
+    /// the only one a pasted signing secret is saved for. It is the URL on
+    /// record while that sits on an approved address, else the URL on the
+    /// approved address on display; null without a URL token or an approved
+    /// address. <paramref name="unapprovedUrl"/> is the URL a webhook that is
+    /// set up delivers to when the operator has withdrawn its address - shown
+    /// as a fact, not as something to register again.
+    /// </summary>
+    private string? RevolutSetupUrl(SepaBackendCredentials credentials, out string? unapprovedUrl)
+    {
+        unapprovedUrl = null;
+        if (string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken))
+            return null;
+
+        var approved = _webhookDestinations.Approved();
+        var displayedBase = SepaWebhookDestinations.DisplayedBaseUrl(approved, Request);
+        var readbackUrl = SepaApiController.RevolutWebhookReadbackUrl(credentials, displayedBase);
+        var setupUrl = SepaWebhookDestinations.SetupWebhookUrl(
+            approved, displayedBase, SepaApiController.RevolutWebhookPath(credentials.RevolutWebhookToken), readbackUrl);
+        if (!string.Equals(readbackUrl, setupUrl, StringComparison.Ordinal))
+            unapprovedUrl = readbackUrl;
+        return setupUrl;
     }
 
     /// <summary>Wise counterpart of <see cref="PrepareRevolutSettings"/>.</summary>
@@ -680,10 +710,12 @@ public class UISepaController : Controller
                 revolutPublicKeyPem = null;
             }
         }
-        // The same URL the Greenfield API reports: the one recorded for a
-        // webhook that is set up, else the server's own Base URL.
+        // Revolut: the URL to register by hand (see RevolutSetupUrl). Wise has
+        // no manual setup, so its URL is the same one the Greenfield API
+        // reports: the one recorded for a webhook that is set up, else the URL
+        // on an approved address.
         var displayedBase = _webhookDestinations.Displayed(Request);
-        var webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(credentials, displayedBase);
+        var webhookUrl = RevolutSetupUrl(credentials, out var revolutUnapprovedUrl);
         string? wiseScaPublicKeyPem = null;
         if (credentials.HasWiseScaKey)
         {
@@ -725,6 +757,7 @@ public class UISepaController : Controller
                     RevolutPublicKeyPem = revolutPublicKeyPem,
                     RevolutWebhookRegistered = credentials.HasRevolutWebhookSecret && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken),
                     RevolutWebhookUrl = webhookUrl,
+                    RevolutWebhookUnapprovedUrl = revolutUnapprovedUrl,
                     WiseEnvironment = credentials.WiseEnvironment,
                     WiseApiTokenSet = credentials.HasWiseApiToken,
                     WiseProfileId = credentials.WiseProfileId,

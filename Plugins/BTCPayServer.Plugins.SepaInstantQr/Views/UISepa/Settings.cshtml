@@ -183,6 +183,15 @@
                 {
                     <div class="form-text">No webhook URL can be shown: this server has no public HTTPS Base URL (Server Settings &gt; Branding).</div>
                 }
+                @if (!string.IsNullOrEmpty(Model.Settings.RevolutWebhookUnapprovedUrl))
+                {
+                    <div class="form-text text-warning">
+                        The webhook that is set up delivers to
+                        <span class="font-monospace">@Model.Settings.RevolutWebhookUnapprovedUrl</span>,
+                        an address this server no longer approves for webhooks. Do not register it again -
+                        a new signing secret is saved only for a URL on an approved address.
+                    </div>
+                }
             </fieldset>
 
             <fieldset class="border rounded p-3 my-3 @(selectedBackend == "wise" ? "" : "d-none")" data-sepa-backend="wise">

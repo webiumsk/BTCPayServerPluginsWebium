@@ -92,11 +92,20 @@
     client registered at Revolut. It is recorded as the store's webhook URL and
     refused unless it is this store's URL on an approved address.
   - With no approved address no webhook URL is shown or reported, instead of
-    one built from the address of the request.
-  - When saving a newly registered Revolut webhook reports a failure, the
-    database is asked what it holds before anything is withdrawn at Revolut: a
-    save that did commit is treated as the success it is, and a save whose
-    outcome cannot be read leaves both subscriptions in place and says so.
+    one built from the address of the request, and a manual Revolut signing
+    secret is refused: there is no URL it could belong to.
+  - When saving a newly registered Revolut or Wise webhook reports a failure,
+    the database is asked what it holds before anything is withdrawn at the
+    provider: a save that did commit is treated as the success it is, and a
+    save whose outcome cannot be read leaves both subscriptions in place and
+    says so. The same check decides what a failed attempt to put the previous
+    Wise registration back is reported as.
+  - A webhook URL on record whose address the operator has since withdrawn is
+    still reported as the place the existing subscription delivers to, but it
+    is no longer handed out for a new manual Revolut setup: the settings page
+    shows the URL on an approved address as the one to register, and a signing
+    secret (page or `POST revolut/webhook/secret` without `webhookUrl`) is not
+    saved for the withdrawn address.
   - The settings (API and page) report the URL that was given to the provider
     when the webhook was registered (for a pasted Revolut signing secret: the
     URL on display at that moment), not one rebuilt from the current request.
@@ -105,6 +114,12 @@
     unreadable answer) is looked up at the provider by its one-time URL and
     withdrawn, and a registration in progress is no longer abandoned when the
     caller disconnects.
+- A settings save only applies to the settings as its writer read them. Within
+  one BTCPay process writes of a store already ran one at a time; a writer in a
+  second process on the same database is now refused with 409 (an error
+  message on the settings page) instead of overwriting a webhook replacement
+  or removal made in the meantime. A webhook registration that loses this way
+  withdraws the subscription it has just created.
 - Polling runs one loop per backend. A slow or unreachable provider delays
   only the stores of that backend; Fio and NOP stores keep their cadence
   during a Wise or Revolut outage.
@@ -121,6 +136,13 @@
     subscription left behind by a registration whose answer was lost when the
     provider could not be reached for the lookup either; such a subscription
     delivers to a URL of this server that routes nowhere.
+  - BTCPay is meant to run as one process per database. With a second process
+    a lost settings write is refused (see above), but the two do not wait for
+    each other: when a save reports a failure although it committed and the
+    other process changes the same store's webhook in that very moment, a
+    registration can still end up naming a subscription that was withdrawn.
+    Polling keeps settling payments in that case; register the webhook again
+    if confirmations are no longer near-instant.
   - Generating a new Wise SCA key replaces the stored one immediately. Upload
     the new public key to Wise right away - until then statement reads that
     need SCA fail.

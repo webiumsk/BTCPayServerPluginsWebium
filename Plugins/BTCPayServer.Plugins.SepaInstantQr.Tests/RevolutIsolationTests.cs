@@ -634,6 +634,20 @@ public class RevolutIsolationTests
             Assert.IsType<OkObjectResult>(await api.GetSettings(Store, CancellationToken.None)).Value);
         Assert.Equal(regData.RevolutWebhookUrl, readback.RevolutWebhookUrl);
 
+        //    ... but that address is no longer approved, so a manual signing
+        //    secret is not saved for it: the refusal names the URL to register
+        var withdrawnRes = Assert.IsType<ObjectResult>(await api.SetRevolutWebhookSecret(
+            Store, new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_0000000000" }, CancellationToken.None));
+        Assert.Equal(400, withdrawnRes.StatusCode);
+        Assert.Contains(
+            "https://moved.example.org" + autoPath,
+            Assert.IsType<ProblemDetails>(withdrawnRes.Value).Detail);
+        var untouched = config.GetCredentials((await config.GetSettingsAsync(Store))!);
+        Assert.Equal("wh-auto-1", untouched.RevolutWebhookId);
+        Assert.Equal(regData.RevolutWebhookUrl, untouched.RevolutWebhookUrl);
+        Assert.Empty(deletedWebhookIds);
+        serverSettings.Settings.BaseUrl = "https://satflux.org";
+
         // 4. Replacing the auto-registered webhook with a manual secret keeps the
         //    URL the merchant was shown (and has registered at Revolut) and
         //    withdraws the old remote webhook
@@ -642,9 +656,7 @@ public class RevolutIsolationTests
         var manualData = Assert.IsType<Models.SepaSettingsData>(manualRes.Value);
         Assert.True(manualData.RevolutWebhookRegistered);
         Assert.Equal(autoPath, manualData.RevolutWebhookPath);
-        //    ... the full URL included, not one rebuilt from the changed Base URL
         Assert.Equal(regData.RevolutWebhookUrl, manualData.RevolutWebhookUrl);
-        serverSettings.Settings.BaseUrl = "https://satflux.org";
         Assert.Equal(Store, await config.FindWebhookOwnerAsync(RevolutSource.BackendId, autoPath!.Split('/')[^1]));
         Assert.Equal(["wh-auto-1"], deletedWebhookIds);
 
@@ -747,24 +759,48 @@ public class RevolutIsolationTests
         var stored = config.GetCredentials((await config.GetSettingsAsync(Store))!);
         Assert.Equal("whsec_manual_abcdefghij", stored.RevolutWebhookSigningSecret);
         Assert.Equal(aliasUrl, stored.RevolutWebhookUrl);
-    }
 
-    /// <summary>A config service whose webhook save reports a failure before or after it has committed.</summary>
-    private sealed class FaultySaveConfigService(SepaDbContextFactory factory)
-        : SepaConfigService(factory, new EphemeralDataProtectionProvider())
-    {
-        public bool FailBeforeCommit { get; set; }
-        public bool FailAfterCommit { get; set; }
+        // The operator withdraws the alias. The settings still say where the
+        // existing subscription delivers ...
+        api = new SepaApiController(
+            null!, config, new SepaCertificateService(config), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, null!, null!, [new ManualConfirmSource()], serverSettings,
+            ServerConfiguration.WithWebhookAliases());
+        api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        var afterWithdrawal = Assert.IsType<Models.SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await api.GetSettings(Store, CancellationToken.None)).Value);
+        Assert.Equal(aliasUrl, afterWithdrawal.RevolutWebhookUrl);
 
-        public override async Task SaveSettingsWithWebhooksAsync(
-            SepaStoreSettings settings, IReadOnlyCollection<SepaWebhookRouteChange> routes, CancellationToken cancellationToken = default)
+        // ... but a new secret is not saved for that address, stated or not
+        foreach (var statedUrl in new[] { null, aliasUrl })
         {
-            if (FailBeforeCommit)
-                throw new TimeoutException("synthetic: the save never reached the database");
-            await base.SaveSettingsWithWebhooksAsync(settings, routes, cancellationToken);
-            if (FailAfterCommit)
-                throw new TimeoutException("synthetic: the answer to a committed save was lost");
+            var refused = Assert.IsType<ObjectResult>(await api.SetRevolutWebhookSecret(
+                Store,
+                new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_yyyyyyyyyy", WebhookUrl = statedUrl },
+                CancellationToken.None));
+            Assert.Equal(400, refused.StatusCode);
         }
+        stored = config.GetCredentials((await config.GetSettingsAsync(Store))!);
+        Assert.Equal("whsec_manual_abcdefghij", stored.RevolutWebhookSigningSecret);
+        Assert.Equal(aliasUrl, stored.RevolutWebhookUrl);
+
+        // With no approved address at all there is no URL to save a secret for
+        serverSettings.Settings.BaseUrl = null;
+        var nothingApproved = Assert.IsType<ObjectResult>(await api.SetRevolutWebhookSecret(
+            Store, new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_wwwwwwwwww" }, CancellationToken.None));
+        Assert.Equal(400, nothingApproved.StatusCode);
+        Assert.Equal("whsec_manual_abcdefghij",
+            config.GetCredentials((await config.GetSettingsAsync(Store))!).RevolutWebhookSigningSecret);
+        serverSettings.Settings.BaseUrl = "https://moved.example.org";
+
+        // The URL on the approved address, registered and stated, is recorded
+        var approvedUrl = "https://moved.example.org" + saved.RevolutWebhookPath;
+        var movedData = Assert.IsType<Models.SepaSettingsData>(Assert.IsType<OkObjectResult>(await api.SetRevolutWebhookSecret(
+            Store,
+            new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_xxxxxxxxxx", WebhookUrl = approvedUrl },
+            CancellationToken.None)).Value);
+        Assert.Equal(approvedUrl, movedData.RevolutWebhookUrl);
     }
 
     [Fact]
@@ -831,6 +867,18 @@ public class RevolutIsolationTests
         Assert.Equal("wh-2", afterNotSaved.RevolutWebhookId);
         Assert.Equal(afterCommitted.RevolutWebhookToken, afterNotSaved.RevolutWebhookToken);
         Assert.Equal(Store, await config.FindWebhookOwnerAsync(RevolutSource.BackendId, afterNotSaved.RevolutWebhookToken!));
+
+        // The outcome cannot be read at all: nothing is withdrawn, whichever
+        // generation the database holds
+        config.Reset();
+        config.FailAfterCommit = true;
+        config.FailReadsAfterFailedSaves = 1;
+        var unknown = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(Store, null, CancellationToken.None));
+        config.Reset();
+        Assert.Equal(500, unknown.StatusCode);
+        Assert.Contains("could not be confirmed", Assert.IsType<ProblemDetails>(unknown.Value).Detail);
+        Assert.Equal(["wh-1", "wh-3"], deletedWebhookIds);
+        Assert.Equal("wh-4", config.GetCredentials((await config.GetSettingsAsync(Store))!).RevolutWebhookId);
     }
 
     [Fact]
