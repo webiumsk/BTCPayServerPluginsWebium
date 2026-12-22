@@ -250,12 +250,17 @@ backend. Validation errors come back as RFC 7807 problem responses.
 
 Webhook destination: `/revolut/webhook/register` and `/wise/webhook/register`
 subscribe an address of this server that its operator approved, and nothing
-else. Approved are the Base URL set in Server Settings > Branding and the
-aliases listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
+else. Approved are the Base URL set in Server Settings > Branding, the host
+names the operator's reverse proxy serves this server under, and the aliases
+listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
 `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated, e.g.
 `https://shop.example.org;https://pay.example.net`; restart BTCPay after
-changing it). The optional `publicBaseUrl` field picks one of them; without it
-the Base URL is used. Any other address is refused with 400, and so is a
+changing it). The proxy's host names are read from the `VIRTUAL_HOST`
+variable of the BTCPay process, which a btcpayserver-docker deployment fills
+from `BTCPAY_HOST` and `BTCPAY_ADDITIONAL_HOSTS` - an alias set up there needs
+no further setting. Only plain DNS names count (no wildcard or pattern); they
+are taken as HTTPS under the server's root path. The optional `publicBaseUrl`
+field picks one of the approved addresses; without it the Base URL is used. Any other address is refused with 400, and so is a
 registration when nothing is approved - the address a request arrived at does
 not count, because the caller chooses it. Only the form of an address is
 checked (HTTPS, no local name, no private IP literal); that it really leads to

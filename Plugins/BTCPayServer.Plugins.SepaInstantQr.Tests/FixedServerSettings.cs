@@ -19,4 +19,14 @@ internal static class ServerConfiguration
         => new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { [SepaWebhookDestinations.AliasesConfigKey] = aliases })
             .Build();
+
+    /// <summary>Host configuration of a server behind a reverse proxy that serves it under these host names.</summary>
+    public static IConfiguration WithProxyHosts(string proxyHosts, string? rootPath = null)
+        => new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [SepaWebhookDestinations.ProxyHostsVariable] = proxyHosts,
+                ["rootpath"] = rootPath,
+            })
+            .Build();
 }

@@ -292,6 +292,42 @@ public class RevolutSourceTests
     }
 
     [Theory]
+    // btcpayserver-docker: BTCPAY_HOST first, then BTCPAY_ADDITIONAL_HOSTS.
+    [InlineData("https://pay.example.org", "pay.example.org,satflux.org", null, "https://pay.example.org|https://satflux.org")]
+    // No additional host leaves a trailing comma.
+    [InlineData("https://pay.example.org", "pay.example.org,", null, "https://pay.example.org")]
+    [InlineData("https://pay.example.org", " SATFLUX.org , shop.example.net ", null, "https://pay.example.org|https://satflux.org|https://shop.example.net")]
+    // Without a Base URL the proxy's host names are all there is.
+    [InlineData(null, "pay.example.org,satflux.org", null, "https://pay.example.org|https://satflux.org")]
+    // A server under a root path is under it on every host name.
+    [InlineData("https://pay.example.org/btcpay", "pay.example.org,satflux.org", "/btcpay/", "https://pay.example.org/btcpay|https://satflux.org/btcpay")]
+    [InlineData(null, "satflux.org", "/", "https://satflux.org")]
+    // Only plain public DNS names count: no wildcard, no nginx-proxy regex,
+    // no IP literal, no local name, nothing with a scheme, port or path.
+    [InlineData("https://pay.example.org", "*.example.org,~^(.*)\\.example\\.org$,10.0.0.5,203.0.113.7,localhost,btcpay,btcpay.local,https://satflux.org,satflux.org:8443,satflux.org/x", null, "https://pay.example.org")]
+    public void The_reverse_proxys_host_names_are_approved_webhook_addresses(
+        string? serverBaseUrl, string proxyHosts, string? rootPath, string expected)
+    {
+        Assert.Equal(expected, string.Join("|",
+            SepaWebhookDestinations.ApprovedBaseUrls(serverBaseUrl, null, proxyHosts, rootPath)));
+    }
+
+    [Fact]
+    public void An_alias_of_the_reverse_proxy_can_be_asked_for_without_any_further_setting()
+    {
+        var destinations = new SepaWebhookDestinations(
+            new FixedServerSettings("https://pay.example.org"),
+            ServerConfiguration.WithProxyHosts("pay.example.org,satflux.org"));
+
+        var approved = destinations.Approved();
+
+        Assert.Equal("https://satflux.org", SepaWebhookDestinations.ChooseBaseUrl(approved, "https://satflux.org"));
+        Assert.Equal("https://pay.example.org", SepaWebhookDestinations.ChooseBaseUrl(approved, null));
+        // A host the proxy does not serve stays refused.
+        Assert.Null(SepaWebhookDestinations.ChooseBaseUrl(approved, "https://collector.example.org"));
+    }
+
+    [Theory]
     // No address asked for: the server's Base URL.
     [InlineData(null, "https://pay.example.org")]
     [InlineData("  ", "https://pay.example.org")]

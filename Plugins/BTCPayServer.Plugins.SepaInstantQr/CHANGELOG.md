@@ -22,6 +22,17 @@
     `bankDetails`, so a shape this version does not read can be reported.
   - Still open for such a token: whether Wise serves the balance statement
     after the SCA signature. A passing test remains the check.
+- Webhook addresses without a separate setting:
+  - The host names the server's reverse proxy serves it under are approved
+    webhook addresses as well. They are read from the `VIRTUAL_HOST` variable
+    of the BTCPay process, which btcpayserver-docker fills from `BTCPAY_HOST`
+    and `BTCPAY_ADDITIONAL_HOSTS`. A control panel that passes such an alias as
+    `publicBaseUrl` no longer needs it listed in
+    `BTCPAY_SEPA_WEBHOOK_BASE_URLS`; that setting stays for addresses the proxy
+    variable does not name.
+  - Only plain DNS names count (no wildcard, no nginx-proxy pattern, no IP
+    literal, no local name). They are taken as HTTPS under the server's root
+    path. Any other `publicBaseUrl` is still refused with 400.
 
 ## 0.9.0.0 - unreleased
 

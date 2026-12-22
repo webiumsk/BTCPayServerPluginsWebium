@@ -1429,7 +1429,7 @@ public class SepaApiController : ControllerBase
         "No public HTTPS address of this server is approved for webhooks. Set the Base URL in Server Settings > Branding.";
 
     private const string ForeignBaseUrlDetail =
-        "publicBaseUrl is not an approved address of this server. A webhook is registered only for the Base URL set in Server Settings > Branding or for an alias the server operator listed in SEPA_WEBHOOK_BASE_URLS (environment variable BTCPAY_SEPA_WEBHOOK_BASE_URLS).";
+        "publicBaseUrl is not an approved address of this server. A webhook is registered only for the Base URL set in Server Settings > Branding, for a host name the server's reverse proxy serves it under (VIRTUAL_HOST - in btcpayserver-docker BTCPAY_HOST and BTCPAY_ADDITIONAL_HOSTS), or for an alias the server operator listed in SEPA_WEBHOOK_BASE_URLS (environment variable BTCPAY_SEPA_WEBHOOK_BASE_URLS).";
 
     private string? DisplayedWebhookBaseUrl() => _webhookDestinations.Displayed(Request);
 
