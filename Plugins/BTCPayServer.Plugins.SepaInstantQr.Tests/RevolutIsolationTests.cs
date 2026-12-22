@@ -243,6 +243,112 @@ public class RevolutIsolationTests
         Assert.Equal(SepaPaymentRequestState.Confirmed, row.State);
     }
 
+    private sealed class GatedPollingSource(string id, Task release) : IPollingConfirmationSource
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _polls;
+        public Task Entered => _entered.Task;
+        public int Polls => Volatile.Read(ref _polls);
+        public string Id => id;
+        public bool RequiresPolling => true;
+        public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(60);
+
+        public Task<ConfirmationTestResult> TestAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
+            => Task.FromResult(new ConfirmationTestResult(true, null));
+
+        public async Task PollStoreAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _polls);
+            _entered.TrySetResult();
+            await release.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task SeedLaneStoresAsync()
+    {
+        await _database.ResetAsync();
+        await using var ctx = _database.Factory.CreateContext();
+        foreach (var backend in new[] { "stalled-bank", "healthy-bank" })
+        {
+            ctx.SepaStoreSettings.Add(new SepaStoreSettings
+            {
+                StoreId = "lane-" + backend,
+                Enabled = true,
+                Iban = OriginalIban,
+                Beneficiary = "Lane Merchant",
+                ConfirmationBackend = backend,
+            });
+            ctx.SepaPaymentRequests.Add(new SepaPaymentRequest
+            {
+                Reference = "QR-lane-" + backend,
+                InvoiceId = "synthetic-invoice-" + backend,
+                StoreId = "lane-" + backend,
+                Iban = OriginalIban,
+                AmountDue = 5m,
+                Currency = "EUR",
+                Backend = backend,
+                State = SepaPaymentRequestState.Pending,
+            });
+        }
+        await ctx.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task A_backend_stalled_across_ticks_does_not_stop_another_backend_from_polling_again()
+    {
+        await SeedLaneStoresAsync();
+
+        var releaseStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalled = new GatedPollingSource("stalled-bank", releaseStalled.Task);
+        var healthy = new GatedPollingSource("healthy-bank", Task.CompletedTask) { PollInterval = TimeSpan.Zero };
+        using var hosted = new SepaPollingHostedService(
+            _database.Factory, [stalled, healthy], NullLogger<SepaPollingHostedService>.Instance)
+        {
+            MasterTickInterval = TimeSpan.FromMilliseconds(50),
+        };
+
+        await hosted.StartAsync(CancellationToken.None);
+        try
+        {
+            await stalled.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // The stalled backend never returns from its first poll; the healthy
+            // one has to keep coming round on its own schedule regardless.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (healthy.Polls < 3 && DateTime.UtcNow < deadline)
+                await Task.Delay(25);
+
+            Assert.True(healthy.Polls >= 3, $"healthy backend polled {healthy.Polls} time(s)");
+            Assert.Equal(1, stalled.Polls);
+        }
+        finally
+        {
+            releaseStalled.SetResult();
+            await hosted.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task A_stalled_backend_does_not_hold_up_the_stores_of_another_backend()
+    {
+        await SeedLaneStoresAsync();
+
+        var releaseStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalled = new GatedPollingSource("stalled-bank", releaseStalled.Task);
+        var healthy = new GatedPollingSource("healthy-bank", Task.CompletedTask);
+        var hosted = new SepaPollingHostedService(
+            _database.Factory, [stalled, healthy], NullLogger<SepaPollingHostedService>.Instance);
+
+        var pass = hosted.PollAllAsync(CancellationToken.None);
+        await stalled.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+        // The healthy backend is polled while the stalled one is still waiting on its provider.
+        await healthy.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(pass.IsCompleted);
+
+        releaseStalled.SetResult();
+        await pass.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
     [Fact]
     public async Task Cross_store_webhook_cannot_settle_or_mutate_another_stores_request()
     {
@@ -441,13 +547,21 @@ public class RevolutIsolationTests
         await config.SaveSettingsAsync(settings);
 
         var deletedWebhookIds = new List<string>();
+        var storedWebhookIdsAtRemoteDelete = new List<string?>();
+        var nextAutoWebhook = 0;
         var bank = new RevolutBankStub(req =>
         {
             if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/api/2.0/webhooks")
-                return Json(new { id = "wh-auto-1", signing_secret = "whsec_auto_1234567890" });
+            {
+                nextAutoWebhook++;
+                return Json(new { id = $"wh-auto-{nextAutoWebhook}", signing_secret = "whsec_auto_1234567890" });
+            }
             if (req.Method == HttpMethod.Delete && req.RequestUri!.AbsolutePath.StartsWith("/api/2.0/webhooks/"))
             {
                 deletedWebhookIds.Add(req.RequestUri.AbsolutePath["/api/2.0/webhooks/".Length..]);
+                // What the store has saved at the moment Revolut is asked to withdraw.
+                var stored = config.GetSettingsAsync(Store).GetAwaiter().GetResult();
+                storedWebhookIdsAtRemoteDelete.Add(config.GetCredentials(stored!).RevolutWebhookId);
                 return new HttpResponseMessage(HttpStatusCode.NoContent);
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -490,19 +604,36 @@ public class RevolutIsolationTests
         Assert.StartsWith("https://satflux.org/plugins/sepa-instant-qr/webhooks/revolut/", regData.RevolutWebhookUrl);
         var autoPath = regData.RevolutWebhookPath;
 
-        // 4. Replacing auto-registered webhook with manual secret rotates token and deletes old remote webhook
+        // 4. Replacing the auto-registered webhook with a manual secret keeps the
+        //    URL the merchant was shown (and has registered at Revolut) and
+        //    withdraws the old remote webhook
         var manualRes = Assert.IsType<OkObjectResult>(await api.SetRevolutWebhookSecret(
             Store, new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_1234567890" }, CancellationToken.None));
         var manualData = Assert.IsType<Models.SepaSettingsData>(manualRes.Value);
         Assert.True(manualData.RevolutWebhookRegistered);
-        Assert.NotEqual(autoPath, manualData.RevolutWebhookPath);
+        Assert.Equal(autoPath, manualData.RevolutWebhookPath);
+        Assert.Equal(Store, await config.FindWebhookOwnerAsync(RevolutSource.BackendId, autoPath!.Split('/')[^1]));
         Assert.Equal(["wh-auto-1"], deletedWebhookIds);
 
-        // 5. Clear credentials -> removes SepaStoreWebhooks row and resets backend
+        // 5. Removing an auto-registered webhook saves the local state before
+        //    Revolut is asked to withdraw the subscription
+        Assert.IsType<OkObjectResult>(await api.RegisterRevolutWebhook(
+            Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
+        var removedRes = Assert.IsType<OkObjectResult>(await api.DeleteRevolutWebhook(Store, CancellationToken.None));
+        Assert.False(Assert.IsType<Models.SepaSettingsData>(removedRes.Value).RevolutWebhookRegistered);
+        Assert.Equal(["wh-auto-1", "wh-auto-2"], deletedWebhookIds);
+        Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
+
+        // 6. Clear credentials -> removes SepaStoreWebhooks row and resets backend,
+        //    again local state first
+        Assert.IsType<OkObjectResult>(await api.RegisterRevolutWebhook(
+            Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
         var clearRes = Assert.IsType<OkObjectResult>(await api.ClearRevolutCredentials(Store, CancellationToken.None));
         var clearData = Assert.IsType<Models.SepaSettingsData>(clearRes.Value);
         Assert.False(clearData.RevolutApiKeySet);
         Assert.False(clearData.RevolutWebhookRegistered);
+        Assert.Equal(["wh-auto-1", "wh-auto-2", "wh-auto-3"], deletedWebhookIds);
+        Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
         await using var ctx = _database.Factory.CreateContext();
         Assert.Empty(await ctx.SepaStoreWebhooks.ToListAsync());
     }

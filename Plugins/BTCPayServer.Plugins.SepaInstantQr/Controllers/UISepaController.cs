@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -133,7 +134,7 @@ public class UISepaController : Controller
             return View(fioPage);
         }
 
-        var (revolutError, pendingWebhookAction) = PrepareRevolutSettings(settings, model);
+        var (revolutError, revolutRoute, revolutCleanup) = PrepareRevolutSettings(settings, model);
         if (revolutError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.RevolutApiKey)}", revolutError);
@@ -142,7 +143,7 @@ public class UISepaController : Controller
             return View(revolutPage);
         }
 
-        var (wiseError, pendingWiseWebhookAction) = PrepareWiseSettings(settings, model);
+        var (wiseError, wiseRoute, wiseCleanup) = PrepareWiseSettings(settings, model);
         if (wiseError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.WiseApiToken)}", wiseError);
@@ -191,11 +192,18 @@ public class UISepaController : Controller
             return View(page);
         }
 
-        await _configService.SaveSettingsAsync(settings);
-        if (pendingWebhookAction is not null)
-            await pendingWebhookAction();
-        if (pendingWiseWebhookAction is not null)
-            await pendingWiseWebhookAction();
+        // Credentials and the webhook routes they describe go in together;
+        // subscriptions at the provider are withdrawn only once that is saved.
+        var routeChanges = new List<SepaWebhookRouteChange>();
+        if (revolutRoute is not null)
+            routeChanges.Add(revolutRoute);
+        if (wiseRoute is not null)
+            routeChanges.Add(wiseRoute);
+        await _configService.SaveSettingsWithWebhooksAsync(settings, routeChanges);
+        if (revolutCleanup is not null)
+            await revolutCleanup();
+        if (wiseCleanup is not null)
+            await wiseCleanup();
 
         if (_handlers.Support(SepaInstantQrPlugin.SepaPaymentMethodId))
         {
@@ -267,7 +275,12 @@ public class UISepaController : Controller
         return await _configService.TrySetFioTokenAsync(settings, model.FioToken, cancellationToken);
     }
 
-    private (string? Error, Func<Task>? PostSaveWebhookAction) PrepareRevolutSettings(
+    /// <summary>
+    /// Stages the Revolut fields on <paramref name="settings"/>. Route is the
+    /// webhook routing row to write in the same save; RemoteCleanup withdraws a
+    /// replaced subscription at Revolut and runs after that save.
+    /// </summary>
+    private (string? Error, SepaWebhookRouteChange? Route, Func<Task>? RemoteCleanup) PrepareRevolutSettings(
         SepaStoreSettings settings, SepaSettingsViewModel model)
     {
         var credentials = _configService.GetCredentials(settings);
@@ -286,9 +299,8 @@ public class UISepaController : Controller
             if (settings.ConfirmationBackend == RevolutSource.BackendId)
                 settings.ConfirmationBackend = "manual";
 
-            return (null, async () =>
+            return (null, new SepaWebhookRouteChange(RevolutSource.BackendId, null, null), async () =>
             {
-                await _configService.DeleteWebhookAsync(settings.StoreId, RevolutSource.BackendId);
                 if (previousCredentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(previousWebhookId))
                 {
                     try
@@ -308,36 +320,37 @@ public class UISepaController : Controller
         {
             var trimmed = model.RevolutApiKey.Trim();
             if (trimmed.Length < 10 || trimmed.Any(char.IsWhiteSpace))
-                return ("The Revolut API key format is invalid.", null);
+                return ("The Revolut API key format is invalid.", null, null);
             apiKey = trimmed;
         }
 
         var webhookSecret = credentials.RevolutWebhookSigningSecret;
         var webhookToken = credentials.RevolutWebhookToken;
         var webhookId = credentials.RevolutWebhookId;
-        Func<Task>? postSaveAction = null;
+        SepaWebhookRouteChange? route = null;
+        Func<Task>? remoteCleanup = null;
 
         if (!string.IsNullOrWhiteSpace(model.RevolutWebhookSecret))
         {
             var trimmedSecret = model.RevolutWebhookSecret.Trim();
             if (trimmedSecret.Length < 8)
-                return ("Webhook signing secret is too short.", null);
+                return ("Webhook signing secret is too short.", null, null);
 
             var previousCredentials = credentials;
             var previousWebhookId = credentials.RevolutWebhookId;
             var replacingAuto = !string.IsNullOrWhiteSpace(previousWebhookId);
             webhookSecret = trimmedSecret;
             webhookId = null;
-            webhookToken = !replacingAuto && !string.IsNullOrWhiteSpace(webhookToken)
-                ? webhookToken
-                : SepaConfigService.GenerateWebhookToken();
+            // Keep the URL shown on this page - the merchant has just registered
+            // it at Revolut. A replaced auto-registered subscription is withdrawn
+            // after the save; its deliveries no longer verify against the new secret.
+            if (string.IsNullOrWhiteSpace(webhookToken))
+                webhookToken = SepaConfigService.GenerateWebhookToken();
 
-            var tokenToPersist = webhookToken;
-            postSaveAction = async () =>
+            route = new SepaWebhookRouteChange(RevolutSource.BackendId, webhookToken, null);
+            if (replacingAuto && previousCredentials.HasRevolutApiKey)
             {
-                await _configService.UpsertWebhookAsync(
-                    settings.StoreId, RevolutSource.BackendId, tokenToPersist, externalWebhookId: null);
-                if (replacingAuto && previousCredentials.HasRevolutApiKey)
+                remoteCleanup = async () =>
                 {
                     try
                     {
@@ -347,8 +360,8 @@ public class UISepaController : Controller
                     {
                         // Best-effort cleanup of replaced remote webhook.
                     }
-                }
-            };
+                };
+            }
         }
         else if (!string.IsNullOrWhiteSpace(apiKey) && string.IsNullOrWhiteSpace(webhookToken))
         {
@@ -376,10 +389,11 @@ public class UISepaController : Controller
             });
         }
 
-        return (null, postSaveAction);
+        return (null, route, remoteCleanup);
     }
 
-    private (string? Error, Func<Task>? PostSaveWebhookAction) PrepareWiseSettings(
+    /// <summary>Wise counterpart of <see cref="PrepareRevolutSettings"/>.</summary>
+    private (string? Error, SepaWebhookRouteChange? Route, Func<Task>? RemoteCleanup) PrepareWiseSettings(
         SepaStoreSettings settings, SepaSettingsViewModel model)
     {
         var credentials = _configService.GetCredentials(settings);
@@ -398,7 +412,8 @@ public class UISepaController : Controller
             if (settings.ConfirmationBackend == WiseSource.BackendId)
                 settings.ConfirmationBackend = "manual";
 
-            return (null, () => RetireWiseWebhookAsync(settings, previousCredentials));
+            return (null, new SepaWebhookRouteChange(WiseSource.BackendId, null, null),
+                () => WithdrawWiseSubscriptionAsync(settings.StoreId, settings.Iban, previousCredentials));
         }
 
         var apiToken = credentials.WiseApiToken;
@@ -406,7 +421,7 @@ public class UISepaController : Controller
         {
             var trimmed = model.WiseApiToken.Trim();
             if (trimmed.Length < 10 || trimmed.Any(char.IsWhiteSpace))
-                return ("The Wise API token format is invalid.", null);
+                return ("The Wise API token format is invalid.", null, null);
             apiToken = trimmed;
         }
 
@@ -433,22 +448,23 @@ public class UISepaController : Controller
             if (SepaApiController.WiseWebhookTargetChanged(credentials, updated))
             {
                 _configService.ApplyCredentials(settings, updated with { WiseWebhookId = null, WiseWebhookToken = null });
-                return (null, () => RetireWiseWebhookAsync(settings, credentials));
+                return (null, new SepaWebhookRouteChange(WiseSource.BackendId, null, null),
+                    () => WithdrawWiseSubscriptionAsync(settings.StoreId, settings.Iban, credentials));
             }
 
             _configService.ApplyCredentials(settings, updated);
         }
 
-        return (null, null);
+        return (null, null, null);
     }
 
     /// <summary>
-    /// Drops the local Wise webhook route and withdraws the subscription at
-    /// Wise with the credentials (and profile) that created it.
+    /// Withdraws the subscription at Wise with the credentials (and profile)
+    /// that created it. The local route is removed by the settings save.
     /// </summary>
-    private async Task RetireWiseWebhookAsync(SepaStoreSettings settings, SepaBackendCredentials previousCredentials)
+    private async Task WithdrawWiseSubscriptionAsync(
+        string storeId, string? storeIban, SepaBackendCredentials previousCredentials)
     {
-        await _configService.DeleteWebhookAsync(settings.StoreId, WiseSource.BackendId);
         if (!previousCredentials.HasWiseApiToken || string.IsNullOrWhiteSpace(previousCredentials.WiseWebhookId))
             return;
 
@@ -458,7 +474,7 @@ public class UISepaController : Controller
             if (profileId is not > 0)
             {
                 var ctx = await _wiseAccountDirectory.ResolveProfileContextAsync(
-                    settings.StoreId, previousCredentials, settings.Iban, forceRefresh: false, CancellationToken.None);
+                    storeId, previousCredentials, storeIban, forceRefresh: false, CancellationToken.None);
                 profileId = ctx?.ProfileId;
             }
             if (profileId is > 0)

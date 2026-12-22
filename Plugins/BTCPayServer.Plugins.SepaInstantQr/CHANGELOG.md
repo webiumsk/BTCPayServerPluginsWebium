@@ -50,10 +50,24 @@
     saved in one transaction. A registration the provider accepted but that
     could not be saved is withdrawn and the previous setup stays in place.
   - Changing the Wise profile or environment withdraws the webhook registered
-    for the old one; polling continues until a new webhook is registered.
+    for the old one; polling continues until a new webhook is registered. This
+    also holds when the environment is changed through `PUT settings`.
+  - Removing a webhook or clearing credentials saves the local state first and
+    only then asks the provider to withdraw the subscription, so a failed save
+    leaves the working subscription in place.
+  - While Wise is creating a replacement subscription the store reads as "no
+    webhook registered". If the process stops at that point, the store keeps
+    confirming by polling and shows that a webhook has to be registered again,
+    instead of naming a subscription it can no longer receive.
+  - The settings page saves webhook routes together with the credentials.
+  - Pasting a manual Revolut signing secret keeps the webhook URL shown on the
+    page, also when it replaces an automatically registered webhook.
   - "Test confirmation backend" for Wise resolves the receiving IBAN the same
     way a live credit does (the statement's IBAN wins over account details).
   - A webhook base URL may be a public IPv6 literal.
+- Polling runs one loop per backend. A slow or unreachable provider delays
+  only the stores of that backend; Fio and NOP stores keep their cadence
+  during a Wise or Revolut outage.
 - Known limits:
   - **Downgrade:** Revolut and Wise credentials live in the same encrypted
     record as the Fio and NOP credentials. Plugin versions before 0.9.0.0 do
@@ -63,7 +77,8 @@
     again once 0.9.0.0 is installed.
   - Removing a webhook always revokes it locally (deliveries are rejected). The
     removal at the provider is attempted once; if it fails, delete the
-    subscription in the provider's console.
+    subscription in the provider's console. The same applies to a Wise
+    subscription left behind by a registration that was interrupted.
   - Generating a new Wise SCA key replaces the stored one immediately. Upload
     the new public key to Wise right away - until then statement reads that
     need SCA fail.

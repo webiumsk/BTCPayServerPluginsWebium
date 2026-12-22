@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -82,43 +83,57 @@ public class SepaConfigService
     /// routed by and the secret it is verified with never disagree. A null
     /// <paramref name="rawToken"/> removes the routing row.
     /// </summary>
-    public async Task SaveSettingsWithWebhookAsync(
+    public Task SaveSettingsWithWebhookAsync(
         SepaStoreSettings settings,
         string backend,
         string? rawToken,
         string? externalWebhookId,
         CancellationToken cancellationToken = default)
+        => SaveSettingsWithWebhooksAsync(
+            settings, [new SepaWebhookRouteChange(backend, rawToken, externalWebhookId)], cancellationToken);
+
+    /// <summary>
+    /// Same as <see cref="SaveSettingsWithWebhookAsync"/> for several backends
+    /// at once (the settings page can change Revolut and Wise in one save).
+    /// </summary>
+    public async Task SaveSettingsWithWebhooksAsync(
+        SepaStoreSettings settings,
+        IReadOnlyCollection<SepaWebhookRouteChange> routes,
+        CancellationToken cancellationToken = default)
     {
-        var normalizedBackend = backend.Trim().ToLowerInvariant();
         await using var ctx = _dbContextFactory.CreateContext();
         await StageSettingsAsync(ctx, settings, cancellationToken);
 
-        var row = await ctx.SepaStoreWebhooks
-            .FirstOrDefaultAsync(w => w.StoreId == settings.StoreId && w.Backend == normalizedBackend, cancellationToken);
-        if (rawToken is null)
+        foreach (var route in routes)
         {
-            if (row is not null)
-                ctx.SepaStoreWebhooks.Remove(row);
-        }
-        else if (row is null)
-        {
-            await ctx.SepaStoreWebhooks.AddAsync(new SepaStoreWebhook
+            var normalizedBackend = route.Backend.Trim().ToLowerInvariant();
+            var row = await ctx.SepaStoreWebhooks
+                .FirstOrDefaultAsync(w => w.StoreId == settings.StoreId && w.Backend == normalizedBackend, cancellationToken);
+            if (route.RawToken is null)
             {
-                StoreId = settings.StoreId,
-                Backend = normalizedBackend,
-                TokenHash = HashWebhookToken(rawToken),
-                ExternalWebhookId = externalWebhookId,
-                CreatedAt = DateTimeOffset.UtcNow,
-            }, cancellationToken);
-        }
-        else
-        {
-            row.TokenHash = HashWebhookToken(rawToken);
-            row.ExternalWebhookId = externalWebhookId;
-            row.UpdatedAt = DateTimeOffset.UtcNow;
+                if (row is not null)
+                    ctx.SepaStoreWebhooks.Remove(row);
+            }
+            else if (row is null)
+            {
+                await ctx.SepaStoreWebhooks.AddAsync(new SepaStoreWebhook
+                {
+                    StoreId = settings.StoreId,
+                    Backend = normalizedBackend,
+                    TokenHash = HashWebhookToken(route.RawToken),
+                    ExternalWebhookId = route.ExternalWebhookId,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                }, cancellationToken);
+            }
+            else
+            {
+                row.TokenHash = HashWebhookToken(route.RawToken);
+                row.ExternalWebhookId = route.ExternalWebhookId;
+                row.UpdatedAt = DateTimeOffset.UtcNow;
+            }
         }
 
-        // One SaveChanges = one database transaction for both rows.
+        // One SaveChanges = one database transaction for all rows.
         await ctx.SaveChangesAsync(cancellationToken);
     }
 
@@ -312,3 +327,9 @@ public class SepaConfigService
         }
     }
 }
+
+/// <summary>
+/// A webhook routing row to write together with the settings: the token a
+/// delivery is routed by, or a null token to remove the backend's row.
+/// </summary>
+public sealed record SepaWebhookRouteChange(string Backend, string? RawToken, string? ExternalWebhookId);

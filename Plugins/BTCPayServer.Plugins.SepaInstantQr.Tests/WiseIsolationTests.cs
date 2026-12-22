@@ -555,6 +555,10 @@ public class WiseIsolationTests : IAsyncLifetime
 
         var failSubscribe = true;
         string? observedTokenDuringSubscribe = null;
+        SepaBackendCredentials? storedDuringSubscribe = null;
+        string? routeOwnerDuringSubscribe = null;
+        var routeOwnersAtRemoteDelete = new List<string?>();
+        string? liveToken = null;
         var deletedSubscriptionIds = new List<string>();
         var deletedSubscriptionPaths = new List<string>();
         var nextSubNum = 0;
@@ -578,6 +582,12 @@ public class WiseIsolationTests : IAsyncLifetime
                     var rest = body[(idx + marker.Length)..];
                     observedTokenDuringSubscribe = rest[..rest.IndexOf('"')];
                 }
+                // What the store has saved while Wise is creating the subscription
+                // (the moment Wise sends its test probe to the new URL).
+                storedDuringSubscribe = configService.GetCredentials(
+                    configService.GetSettingsAsync(storeId).GetAwaiter().GetResult()!);
+                routeOwnerDuringSubscribe = configService
+                    .FindWebhookOwnerAsync(WiseSource.BackendId, observedTokenDuringSubscribe!).GetAwaiter().GetResult();
                 if (failSubscribe)
                     return new HttpResponseMessage(HttpStatusCode.InternalServerError);
 
@@ -588,6 +598,9 @@ public class WiseIsolationTests : IAsyncLifetime
             {
                 deletedSubscriptionIds.Add(path.Split('/').Last());
                 deletedSubscriptionPaths.Add(path);
+                routeOwnersAtRemoteDelete.Add(liveToken is null
+                    ? null
+                    : configService.FindWebhookOwnerAsync(WiseSource.BackendId, liveToken).GetAwaiter().GetResult());
                 return new HttpResponseMessage(HttpStatusCode.NoContent);
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -612,7 +625,11 @@ public class WiseIsolationTests : IAsyncLifetime
         var failObj = Assert.IsType<ObjectResult>(failRes);
         Assert.Equal(502, failObj.StatusCode);
         Assert.NotNull(observedTokenDuringSubscribe);
+        Assert.Equal(storeId, routeOwnerDuringSubscribe);
         Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, observedTokenDuringSubscribe!));
+        var storedAfterFailure = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+        Assert.Null(storedAfterFailure.WiseWebhookId);
+        Assert.Null(storedAfterFailure.WiseWebhookToken);
 
         // 2. Successful registration persists token + sub-1
         failSubscribe = false;
@@ -631,6 +648,26 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.Contains("sub-1", deletedSubscriptionIds);
         Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token1));
         var token2 = observedTokenDuringSubscribe!;
+        // While sub-2 was being created the store no longer named sub-1: had the
+        // process stopped there, it would read as "no webhook registered"
+        // instead of pointing at a subscription whose route is gone.
+        Assert.Null(storedDuringSubscribe!.WiseWebhookId);
+        Assert.Equal(token2, storedDuringSubscribe.WiseWebhookToken);
+        Assert.Equal(storeId, routeOwnerDuringSubscribe);
+
+        // 3b. A failed re-registration puts sub-2 back, credentials and route together
+        failSubscribe = true;
+        var failAgain = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(
+            storeId, new SepaWiseWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
+        Assert.Equal(502, failAgain.StatusCode);
+        failSubscribe = false;
+        Assert.Null(storedDuringSubscribe!.WiseWebhookId);
+        var storedAfterFailedReplace = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+        Assert.Equal("sub-2", storedAfterFailedReplace.WiseWebhookId);
+        Assert.Equal(token2, storedAfterFailedReplace.WiseWebhookToken);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token2));
+        Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, observedTokenDuringSubscribe!));
+        Assert.DoesNotContain("sub-2", deletedSubscriptionIds);
 
         // 4. Saving credentials with the same profile keeps the subscription
         var same = Assert.IsType<OkObjectResult>(await controller.SetWiseCredentials(
@@ -653,17 +690,81 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.Null(storedAfterMove.WiseWebhookId);
         Assert.Null(storedAfterMove.WiseWebhookToken);
         Assert.Equal("wise-token-lifecycle-12345", storedAfterMove.WiseApiToken);
+
+        // 6. Removing the webhook drops the local route before Wise is asked to
+        //    withdraw the subscription
+        Assert.IsType<OkObjectResult>(await controller.SetWiseCredentials(
+            storeId, new SepaWiseCredentialsRequest { ProfileId = 777 }, CancellationToken.None));
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(
+            storeId, new SepaWiseWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
+        liveToken = observedTokenDuringSubscribe!;
+        var removed = Assert.IsType<OkObjectResult>(await controller.DeleteWiseWebhook(storeId, CancellationToken.None));
+        Assert.False(Assert.IsType<SepaSettingsData>(removed.Value).WiseWebhookRegistered);
+        Assert.Equal("sub-3", deletedSubscriptionIds[^1]);
+        Assert.Null(routeOwnersAtRemoteDelete[^1]);
+
+        // 7. Clearing the credentials does the same
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(
+            storeId, new SepaWiseWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
+        liveToken = observedTokenDuringSubscribe!;
+        var cleared = Assert.IsType<OkObjectResult>(await controller.ClearWiseCredentials(storeId, CancellationToken.None));
+        Assert.False(Assert.IsType<SepaSettingsData>(cleared.Value).WiseApiTokenSet);
+        Assert.Equal("sub-4", deletedSubscriptionIds[^1]);
+        Assert.Null(routeOwnersAtRemoteDelete[^1]);
+    }
+
+    [Fact]
+    public async Task SaveSettingsWithWebhooks_IsAllOrNothing_AcrossSettingsAndEveryRoute()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "atomic-routes-a";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Before",
+            ConfirmationBackend = "manual",
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials { RevolutWebhookSigningSecret = "whsec_before_1234567890" });
+        await configService.SaveSettingsWithWebhookAsync(settings, RevolutSource.BackendId, "revolut-token-before", null);
+
+        // Another store already owns this Wise token, so writing it for this
+        // store breaks the unique (Backend, TokenHash) index - after the Revolut
+        // route of the same save has been staged.
+        await configService.UpsertWebhookAsync("atomic-routes-b", WiseSource.BackendId, "wise-token-taken", null);
+
+        settings.Beneficiary = "After";
+        configService.ApplyCredentials(settings, new SepaBackendCredentials { RevolutWebhookSigningSecret = "whsec_after_1234567890" });
+        await Assert.ThrowsAsync<DbUpdateException>(() => configService.SaveSettingsWithWebhooksAsync(settings,
+        [
+            new SepaWebhookRouteChange(RevolutSource.BackendId, "revolut-token-after", null),
+            new SepaWebhookRouteChange(WiseSource.BackendId, "wise-token-taken", null),
+        ]));
+
+        var stored = (await configService.GetSettingsAsync(storeId))!;
+        Assert.Equal("Before", stored.Beneficiary);
+        Assert.Equal("whsec_before_1234567890", configService.GetCredentials(stored).RevolutWebhookSigningSecret);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(RevolutSource.BackendId, "revolut-token-before"));
+        Assert.Null(await configService.FindWebhookOwnerAsync(RevolutSource.BackendId, "revolut-token-after"));
+        Assert.Equal("atomic-routes-b", await configService.FindWebhookOwnerAsync(WiseSource.BackendId, "wise-token-taken"));
     }
 
     [Theory]
-    [InlineData(StoreBIban, false)]
-    [InlineData(StoreAIban, true)]
-    public async Task WiseTest_ResolvesTheIbanStatementFirst_LikeLiveSettlement(string statementIban, bool expectedOk)
+    [InlineData("bankDetails", StoreBIban, false)]
+    [InlineData("bankDetails", StoreAIban, true)]
+    // Statements without bankDetails name the IBAN under request - live
+    // settlement reads it from there, so the test has to as well.
+    [InlineData("request", StoreBIban, false)]
+    [InlineData("request", StoreAIban, true)]
+    public async Task WiseTest_ResolvesTheIbanStatementFirst_LikeLiveSettlement(
+        string ibanProperty, string statementIban, bool expectedOk)
     {
         var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
         var settings = new SepaStoreSettings
         {
-            StoreId = "wise-test-precedence-" + (expectedOk ? "ok" : "conflict"),
+            StoreId = $"wise-test-precedence-{ibanProperty}-" + (expectedOk ? "ok" : "conflict"),
             Enabled = true,
             CountryProfile = "EU",
             Iban = StoreAIban,
@@ -690,7 +791,7 @@ public class WiseIsolationTests : IAsyncLifetime
             if (path.EndsWith("/balances"))
                 return JsonOk("""[{"id":333,"currency":"EUR","type":"STANDARD"}]""");
             if (path.EndsWith("/statement.json"))
-                return JsonOk("{\"bankDetails\":{\"iban\":\"" + statementIban + "\"},\"transactions\":[]}");
+                return JsonOk("{\"" + ibanProperty + "\":{\"iban\":\"" + statementIban + "\"},\"transactions\":[]}");
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 

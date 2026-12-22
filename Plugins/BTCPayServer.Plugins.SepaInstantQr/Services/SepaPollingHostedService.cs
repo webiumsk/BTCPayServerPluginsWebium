@@ -20,10 +20,12 @@ namespace BTCPayServer.Plugins.SepaInstantQr.Services;
 /// (NOP REST, Fio banka, Revolut catch-up, and future polled bank backends).
 /// Polls only stores that have at least one PENDING payment request - idle stores
 /// cost nothing, and each backend's own PollInterval is respected independently.
+/// Every backend runs in its own loop, stores of one backend one after another.
 /// </summary>
 public class SepaPollingHostedService : BackgroundService
 {
-    private static readonly TimeSpan MasterTickInterval = TimeSpan.FromSeconds(10);
+    /// <summary>How often each backend loop looks for due stores (shortened in tests).</summary>
+    internal TimeSpan MasterTickInterval { get; init; } = TimeSpan.FromSeconds(10);
 
     private readonly SepaDbContextFactory _dbContextFactory;
     private readonly Dictionary<string, IPollingConfirmationSource> _pollingSources;
@@ -40,14 +42,25 @@ public class SepaPollingHostedService : BackgroundService
         _logger = logger;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    /// <summary>
+    /// One loop per backend. A provider that answers slowly (or not at all)
+    /// holds up only the stores of its own backend: Fio and NOP stores keep
+    /// their cadence while Wise or Revolut is having an outage.
+    /// </summary>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+        => Task.WhenAll(_pollingSources.Values.Select(source => RunSourceLoopAsync(source, stoppingToken)));
+
+    private async Task RunSourceLoopAsync(IPollingConfirmationSource source, CancellationToken stoppingToken)
     {
+        // Leave the host's startup path before the first database call.
+        await Task.Yield();
+
         using var timer = new PeriodicTimer(MasterTickInterval);
         do
         {
             try
             {
-                await PollAllAsync(stoppingToken);
+                await PollSourceAsync(source, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -55,36 +68,28 @@ public class SepaPollingHostedService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "SEPA polling tick failed");
+                _logger.LogError(ex, "SEPA polling tick failed ({Backend})", source.Id);
             }
         } while (await timer.WaitNextTickSafeAsync(stoppingToken));
     }
 
-    internal async Task PollAllAsync(CancellationToken ct)
-    {
-        if (_pollingSources.Count == 0)
-            return;
+    /// <summary>One pass over every backend, backends side by side.</summary>
+    internal Task PollAllAsync(CancellationToken ct)
+        => Task.WhenAll(_pollingSources.Values.Select(source => PollSourceAsync(source, ct)));
 
-        var supportedIds = _pollingSources.Keys.ToArray();
+    internal async Task PollSourceAsync(IPollingConfirmationSource source, CancellationToken ct)
+    {
+        var backendId = source.Id;
         List<SepaStoreSettings> stores;
         try
         {
             await using var ctx = _dbContextFactory.CreateContext();
-            var storeIdsWithPending = await ctx.SepaPaymentRequests
-                .AsNoTracking()
-                .Where(r => r.State == SepaPaymentRequestState.Pending)
-                .Select(r => r.StoreId)
-                .Distinct()
-                .ToListAsync(ct);
-
-            if (storeIdsWithPending.Count == 0)
-                return;
-
             stores = await ctx.SepaStoreSettings
                 .AsNoTracking()
                 .Where(s => s.Enabled
-                            && supportedIds.Contains(s.ConfirmationBackend)
-                            && storeIdsWithPending.Contains(s.StoreId))
+                            && s.ConfirmationBackend == backendId
+                            && ctx.SepaPaymentRequests.Any(r =>
+                                r.StoreId == s.StoreId && r.State == SepaPaymentRequestState.Pending))
                 .ToListAsync(ct);
         }
         catch (Npgsql.PostgresException ex) when (ex.SqlState == "42P01")
@@ -95,8 +100,6 @@ public class SepaPollingHostedService : BackgroundService
         foreach (var settings in stores)
         {
             ct.ThrowIfCancellationRequested();
-            if (!_pollingSources.TryGetValue(settings.ConfirmationBackend, out var source))
-                continue;
 
             // Read per store: an earlier slow store must not backdate this
             // attempt and let the next tick poll again inside PollInterval.

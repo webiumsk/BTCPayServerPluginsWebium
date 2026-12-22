@@ -114,18 +114,13 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             var ibanConfirmed = false;
             foreach (var probeBalance in matchingBalances.Take(MaxTestProbeBalances))
             {
-                string? statementIban = null;
+                string? statementIban;
                 using (var statement = await _client.GetBalanceStatementAsync(
                            credentials, context.ProfileId, probeBalance.Id, probeBalance.Currency,
                            now - TimeSpan.FromMinutes(1), now, cancellationToken))
                 {
-                    if (statement.RootElement.TryGetProperty("bankDetails", out var bd)
-                        && bd.ValueKind == JsonValueKind.Object
-                        && bd.TryGetProperty("iban", out var ibanEl)
-                        && ibanEl.ValueKind == JsonValueKind.String)
-                    {
-                        statementIban = ibanEl.GetString();
-                    }
+                    // Same extractor as live settlement (bankDetails.iban, else request.iban).
+                    statementIban = WiseTransactionProcessor.ExtractStatementIban(statement.RootElement);
                 }
 
                 var balanceIban = WiseAccountDirectory.ResolveVerifiedIban(

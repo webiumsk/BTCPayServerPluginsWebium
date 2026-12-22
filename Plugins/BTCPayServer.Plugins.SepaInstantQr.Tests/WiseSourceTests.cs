@@ -170,4 +170,34 @@ public class WiseSourceTests
         Assert.Contains(details, d => d.Iban == "BE68539007547034" && d.Currency == "EUR" && d.BalanceId == 111);
         Assert.Contains(details, d => d.Iban == "DE89370400440532013000" && d.Currency == "EUR");
     }
+
+    [Fact]
+    public void Changing_the_wise_environment_retires_a_registered_webhook()
+    {
+        var registered = new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-environment-12345",
+            WiseProfileId = 777,
+            WiseWebhookId = "sub-prod",
+            WiseWebhookToken = "token-prod",
+        };
+
+        var same = Controllers.SepaApiController.WithWiseEnvironment(registered, "PROD", out var retiredOnSame);
+        Assert.False(retiredOnSame);
+        Assert.Equal("sub-prod", same.WiseWebhookId);
+        Assert.Equal("token-prod", same.WiseWebhookToken);
+
+        var moved = Controllers.SepaApiController.WithWiseEnvironment(registered, "SANDBOX", out var retiredOnMove);
+        Assert.True(retiredOnMove);
+        Assert.Equal("SANDBOX", moved.WiseEnvironment);
+        Assert.Null(moved.WiseWebhookId);
+        Assert.Null(moved.WiseWebhookToken);
+        Assert.Equal("wise-token-environment-12345", moved.WiseApiToken);
+        Assert.Equal(777, moved.WiseProfileId);
+
+        var unregistered = registered with { WiseWebhookId = null, WiseWebhookToken = null };
+        Controllers.SepaApiController.WithWiseEnvironment(unregistered, "SANDBOX", out var retiredWithoutWebhook);
+        Assert.False(retiredWithoutWebhook);
+    }
 }

@@ -99,6 +99,7 @@ public class SepaApiController : ControllerBase
 
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken)
                        ?? new SepaStoreSettings { StoreId = storeId };
+        var previousIban = settings.Iban;
         settings.Enabled = request.Enabled;
         settings.CountryProfile = request.CountryProfile.ToUpperInvariant();
         settings.Iban = IbanValidator.Normalize(request.Iban);
@@ -154,16 +155,32 @@ public class SepaApiController : ControllerBase
             _configService.ApplyCredentials(settings, updatedCredentials);
         }
 
+        // Same rule as POST wise/credentials: a Wise webhook belongs to the
+        // environment it was registered in. Switching the environment here
+        // drops the route with the save and then withdraws the subscription
+        // with the credentials that created it.
+        SepaBackendCredentials? retiredWiseCredentials = null;
         if (!string.IsNullOrEmpty(request.WiseEnvironment))
         {
-            var updatedCredentials = _configService.GetCredentials(settings) with
-            {
-                WiseEnvironment = request.WiseEnvironment.ToUpperInvariant(),
-            };
+            var currentCredentials = _configService.GetCredentials(settings);
+            var updatedCredentials = WithWiseEnvironment(
+                currentCredentials, request.WiseEnvironment.ToUpperInvariant(), out var webhookRetired);
+            if (webhookRetired)
+                retiredWiseCredentials = currentCredentials;
             _configService.ApplyCredentials(settings, updatedCredentials);
         }
 
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        if (retiredWiseCredentials is not null)
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+        else
+            await _configService.SaveSettingsAsync(settings, cancellationToken);
+
+        // Straight after the save: the stored credentials no longer name the
+        // subscription, so nothing that fails later may skip its withdrawal.
+        if (retiredWiseCredentials is not null)
+            await TryDeleteRemoteWiseWebhookAsync(storeId, previousIban, retiredWiseCredentials, CancellationToken.None);
+
         await SyncPaymentMethodConfigAsync(store, request.Enabled);
 
         return Ok(Map(await _configService.GetSettingsAsync(storeId, cancellationToken)));
@@ -325,18 +342,6 @@ public class SepaApiController : ControllerBase
             return NotFound();
 
         var credentials = _configService.GetCredentials(settings);
-        if (credentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookId))
-        {
-            try
-            {
-                await _revolutApiClient.DeleteWebhookAsync(credentials, credentials.RevolutWebhookId!, cancellationToken);
-            }
-            catch
-            {
-                // Best-effort remote cleanup; never block clearing local secrets.
-            }
-        }
-
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutApiKey = null,
@@ -349,8 +354,11 @@ public class SepaApiController : ControllerBase
         if (settings.ConfirmationBackend == RevolutSource.BackendId)
             settings.ConfirmationBackend = "manual";
 
+        // Local state first: if the save fails, the subscription at Revolut is
+        // still the one the stored credentials describe.
         await _configService.SaveSettingsWithWebhookAsync(
             settings, RevolutSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+        await TryDeleteRemoteRevolutWebhookAsync(credentials);
         return Ok(Map(settings));
     }
 
@@ -472,9 +480,11 @@ public class SepaApiController : ControllerBase
         var credentials = _configService.GetCredentials(settings);
         var previousWebhookId = credentials.RevolutWebhookId;
         var replacingAutoRegistered = !string.IsNullOrWhiteSpace(previousWebhookId);
-        // Rotate the URL token if replacing an auto-registered subscription so
-        // the prior subscription can no longer reach this store's endpoint.
-        var token = !replacingAutoRegistered && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
+        // Keep the URL the merchant was shown and has just registered at
+        // Revolut. A replaced auto-registered subscription is withdrawn below;
+        // should that fail, its deliveries are signed with the old secret and
+        // no longer verify.
+        var token = !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
             ? credentials.RevolutWebhookToken!
             : SepaConfigService.GenerateWebhookToken();
 
@@ -512,28 +522,38 @@ public class SepaApiController : ControllerBase
             return NotFound();
 
         var credentials = _configService.GetCredentials(settings);
-        if (credentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(credentials.RevolutWebhookId))
-        {
-            try
-            {
-                await _revolutApiClient.DeleteWebhookAsync(credentials, credentials.RevolutWebhookId!, cancellationToken);
-            }
-            catch
-            {
-                // Best-effort remote cleanup.
-            }
-        }
-
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutWebhookId = null,
             RevolutWebhookSigningSecret = null,
             RevolutWebhookToken = null,
         });
+        // Local state first, then the subscription at Revolut (see ClearRevolutCredentials).
         await _configService.SaveSettingsWithWebhookAsync(
             settings, RevolutSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+        await TryDeleteRemoteRevolutWebhookAsync(credentials);
 
         return Ok(Map(settings));
+    }
+
+    /// <summary>
+    /// Withdraws the auto-registered subscription the given (previous)
+    /// credentials describe. Runs after the local save and ignores the
+    /// caller's cancellation - the local state no longer knows the ID.
+    /// </summary>
+    private async Task TryDeleteRemoteRevolutWebhookAsync(SepaBackendCredentials credentials)
+    {
+        if (!credentials.HasRevolutApiKey || string.IsNullOrWhiteSpace(credentials.RevolutWebhookId))
+            return;
+
+        try
+        {
+            await _revolutApiClient.DeleteWebhookAsync(credentials, credentials.RevolutWebhookId!, CancellationToken.None);
+        }
+        catch
+        {
+            // Best-effort remote cleanup.
+        }
     }
 
     [HttpPost("wise/credentials")]
@@ -622,8 +642,6 @@ public class SepaApiController : ControllerBase
             return NotFound();
 
         var credentials = _configService.GetCredentials(settings);
-        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
-
         _configService.ApplyCredentials(settings, credentials with
         {
             WiseApiToken = null,
@@ -637,8 +655,11 @@ public class SepaApiController : ControllerBase
         if (settings.ConfirmationBackend == WiseSource.BackendId)
             settings.ConfirmationBackend = "manual";
 
+        // Local state first (see SetWiseCredentials): if the save fails, the
+        // subscription at Wise is still the one the stored credentials describe.
         await _configService.SaveSettingsWithWebhookAsync(
             settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, CancellationToken.None);
         return Ok(Map(settings));
     }
 
@@ -710,11 +731,17 @@ public class SepaApiController : ControllerBase
         var token = SepaConfigService.GenerateWebhookToken();
         var webhookUrl = $"{baseUrl}/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{token}";
 
-        // Persist the lookup token BEFORE calling Wise because Wise immediately
-        // sends a signed X-Test-Notification: true probe to webhookUrl during
-        // subscription creation. Roll back cleanly (with CancellationToken.None)
-        // if registration fails or the caller cancels mid-flight.
-        await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, token, externalWebhookId: null, cancellationToken);
+        // Wise sends a signed X-Test-Notification probe to webhookUrl while the
+        // subscription is being created, so the new token has to route before
+        // the call. The route is written together with credentials that carry
+        // the new token and no subscription ID: if the process stops before the
+        // registration is recorded, the store reads as "no webhook registered"
+        // (polling carries on) instead of naming a subscription whose route is
+        // gone.
+        var pendingCredentials = credentials with { WiseWebhookId = null, WiseWebhookToken = token };
+        _configService.ApplyCredentials(settings, pendingCredentials);
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, WiseSource.BackendId, token, externalWebhookId: null, cancellationToken);
 
         WiseWebhookSubscription subscription;
         try
@@ -724,20 +751,19 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
-            await RestorePreviousRouteAsync();
+            await RestorePreviousRegistrationAsync();
             return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
         }
 
-        // Record the subscription id on the route and the new token in the
-        // credentials together. If that fails, withdraw the new subscription and
-        // put the previous route back - the stored credentials still describe it.
+        // Record the subscription ID on the route and in the credentials
+        // together. If that fails, withdraw the new subscription and put the
+        // previous registration back.
         try
         {
-            _configService.ApplyCredentials(settings, credentials with
+            _configService.ApplyCredentials(settings, pendingCredentials with
             {
                 WiseProfileId = profileContext.ProfileId,
                 WiseWebhookId = subscription.Id,
-                WiseWebhookToken = token,
             });
             await _configService.SaveSettingsWithWebhookAsync(
                 settings, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
@@ -754,19 +780,23 @@ public class SepaApiController : ControllerBase
                 // The route is put back below, so the unsaved subscription cannot reach the store.
             }
 
-            await RestorePreviousRouteAsync();
+            await RestorePreviousRegistrationAsync();
             return Problem(statusCode: 500,
                 detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
         }
 
-        // Runs inside the store's write gate, so no other registration can have
-        // replaced the route between the pre-insert above and this restore.
-        async Task RestorePreviousRouteAsync()
+        // Puts back the credentials and the route as they were before this
+        // request, in one transaction. Runs inside the store's write gate, so
+        // no other writer can have changed either in between.
+        async Task RestorePreviousRegistrationAsync()
         {
-            if (!string.IsNullOrWhiteSpace(previousWebhookToken))
-                await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, previousWebhookToken!, previousWebhookId, CancellationToken.None);
-            else
-                await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, CancellationToken.None);
+            _configService.ApplyCredentials(settings, credentials);
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings,
+                WiseSource.BackendId,
+                string.IsNullOrWhiteSpace(previousWebhookToken) ? null : previousWebhookToken,
+                previousWebhookId,
+                CancellationToken.None);
         }
 
         if (!string.IsNullOrWhiteSpace(previousWebhookId)
@@ -795,15 +825,15 @@ public class SepaApiController : ControllerBase
             return NotFound();
 
         var credentials = _configService.GetCredentials(settings);
-        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
-
         _configService.ApplyCredentials(settings, credentials with
         {
             WiseWebhookId = null,
             WiseWebhookToken = null,
         });
+        // Local state first, then the subscription at Wise (see ClearWiseCredentials).
         await _configService.SaveSettingsWithWebhookAsync(
             settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+        await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, CancellationToken.None);
 
         return Ok(Map(settings));
     }
@@ -816,6 +846,22 @@ public class SepaApiController : ControllerBase
         => (!string.IsNullOrWhiteSpace(current.WiseWebhookId) || !string.IsNullOrWhiteSpace(current.WiseWebhookToken))
            && (current.WiseProfileId != updated.WiseProfileId
                || !string.Equals(current.WiseEnvironment, updated.WiseEnvironment, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Credentials with the Wise environment set. A webhook registered in
+    /// another environment does not carry over: its ID and token are dropped
+    /// and <paramref name="webhookRetired"/> tells the caller to remove the
+    /// route and withdraw the subscription with the previous credentials.
+    /// </summary>
+    internal static SepaBackendCredentials WithWiseEnvironment(
+        SepaBackendCredentials current, string environment, out bool webhookRetired)
+    {
+        var updated = current with { WiseEnvironment = environment };
+        webhookRetired = WiseWebhookTargetChanged(current, updated);
+        return webhookRetired
+            ? updated with { WiseWebhookId = null, WiseWebhookToken = null }
+            : updated;
+    }
 
     private async Task TryDeleteRemoteWiseWebhookAsync(
         string storeId, string? storeIban, SepaBackendCredentials credentials, CancellationToken cancellationToken)

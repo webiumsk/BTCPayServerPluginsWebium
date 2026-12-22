@@ -121,8 +121,15 @@ public class WiseTransactionProcessor
         return false;
     }
 
-    private static string? ExtractStatementIban(JsonElement root)
+    /// <summary>
+    /// The receiving IBAN a statement names for its balance: bankDetails.iban,
+    /// else request.iban. Shared with the backend test so both read it the same way.
+    /// </summary>
+    internal static string? ExtractStatementIban(JsonElement root)
     {
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
         if (root.TryGetProperty("bankDetails", out var bankDetails) && bankDetails.ValueKind == JsonValueKind.Object)
         {
             var raw = GetString(bankDetails, "iban");
