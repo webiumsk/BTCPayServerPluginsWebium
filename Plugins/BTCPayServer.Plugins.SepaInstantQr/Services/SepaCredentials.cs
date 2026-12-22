@@ -82,6 +82,15 @@ public record SepaBackendCredentials
     /// </summary>
     public string? WiseWebhookUrl { get; init; }
 
+    /// <summary>
+    /// Wise subscriptions a webhook replacement still has to withdraw, each as
+    /// "profileId:subscriptionId". Written before the new subscription is
+    /// created and cleared once the withdrawal was attempted, so a replacement
+    /// that stops half-way does not take the only record of the replaced
+    /// subscription with it - the next registration works the list off.
+    /// </summary>
+    public string[]? WiseRetiringWebhooks { get; init; }
+
     /// <summary>Optional custom webhook verification public key PEM (defaults to Wise official PROD/SANDBOX key).</summary>
     public string? WiseWebhookPublicKeyPem { get; init; }
 

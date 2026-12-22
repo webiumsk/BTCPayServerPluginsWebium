@@ -77,7 +77,7 @@ public class SepaConfigService
     {
         await using var ctx = _dbContextFactory.CreateContext();
         var savedVersion = await StageSettingsAsync(ctx, settings, cancellationToken);
-        await ctx.SaveChangesAsync(cancellationToken);
+        await SaveStagedAsync(ctx, cancellationToken);
         settings.UpdatedAt = savedVersion ?? settings.UpdatedAt;
     }
 
@@ -140,8 +140,51 @@ public class SepaConfigService
         }
 
         // One SaveChanges = one database transaction for all rows.
-        await ctx.SaveChangesAsync(cancellationToken);
+        await SaveStagedAsync(ctx, cancellationToken);
         settings.UpdatedAt = savedVersion ?? settings.UpdatedAt;
+    }
+
+    /// <summary>
+    /// Saves what was staged. Two writers that both found no settings row (or
+    /// no webhook route) for a store both try to insert one; the one that
+    /// comes second hits the row's unique key. That is the same conflict as a
+    /// refused update - another writer got there first - and is reported as
+    /// one, so callers and the API answer (409) do not tell the two apart.
+    /// </summary>
+    private static async Task SaveStagedAsync(SepaDbContext ctx, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ctx.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException ex) when (ex is not DbUpdateConcurrencyException
+                                           && ex.InnerException is PostgresException
+                                           {
+                                               SqlState: PostgresErrorCodes.UniqueViolation,
+                                               ConstraintName: { } constraint,
+                                           }
+                                           && IsStoreRowKey(ctx, constraint))
+        {
+            throw new DbUpdateConcurrencyException(
+                "The SEPA settings of this store were created by another writer in the meantime.", ex);
+        }
+    }
+
+    /// <summary>
+    /// True for the keys that allow one settings row and one webhook route per
+    /// backend for a store. Other unique keys (a Fio token or a webhook token
+    /// used elsewhere) mean something else and are left as they are.
+    /// </summary>
+    private static bool IsStoreRowKey(SepaDbContext ctx, string constraint)
+    {
+        var settingsKey = ctx.Model.FindEntityType(typeof(SepaStoreSettings))?.FindPrimaryKey()?.GetName();
+        var routeKey = ctx.Model.FindEntityType(typeof(SepaStoreWebhook))?.GetIndexes()
+            .FirstOrDefault(index => index.IsUnique
+                                     && index.Properties.Select(p => p.Name)
+                                         .SequenceEqual([nameof(SepaStoreWebhook.StoreId), nameof(SepaStoreWebhook.Backend)]))
+            ?.GetDatabaseName();
+        return string.Equals(constraint, settingsKey, StringComparison.Ordinal)
+               || string.Equals(constraint, routeKey, StringComparison.Ordinal);
     }
 
     /// <summary>

@@ -943,13 +943,16 @@ public class WiseIsolationTests : IAsyncLifetime
         // is put back, whichever generation the database holds
         Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
         Assert.Equal("sub-7", (await StoredAsync()).WiseWebhookId);
+        // ... and that registration withdrew sub-2, which the store had stopped
+        // naming but had kept on record
+        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5", "sub-6", "sub-2"], deletedSubscriptionIds);
         configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsAfterCommit);
         configService.FailReadsAfterFailedSaves = 1;
         var unknown = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
         configService.Reset();
         Assert.Equal(500, unknown.StatusCode);
         Assert.Contains("could not be confirmed", Assert.IsType<ProblemDetails>(unknown.Value).Detail);
-        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5", "sub-6"], deletedSubscriptionIds);
+        Assert.Equal(["sub-1", "sub-3", "sub-4", "sub-5", "sub-6", "sub-2"], deletedSubscriptionIds);
         var afterUnknown = await StoredAsync();
         Assert.Equal("sub-8", afterUnknown.WiseWebhookId);
         Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, afterUnknown.WiseWebhookToken!));
@@ -979,10 +982,13 @@ public class WiseIsolationTests : IAsyncLifetime
 
         var created = 0;
         var overtake = false;
+        var refuseDelete = false;
         var deletedSubscriptionIds = new List<string>();
         var httpHandler = new MockWiseHandler(req =>
         {
             var path = req.RequestUri!.AbsolutePath;
+            if (refuseDelete && req.Method == HttpMethod.Delete)
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             if (path.EndsWith("/profiles"))
                 return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Overtaken"}]""");
             if (path.EndsWith("/account-details"))
@@ -1034,13 +1040,115 @@ public class WiseIsolationTests : IAsyncLifetime
         overtake = true;
         var overtaken = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
         Assert.Equal(409, overtaken.StatusCode);
+        Assert.Contains("has been withdrawn", Assert.IsType<ProblemDetails>(overtaken.Value).Detail);
         Assert.Equal(["sub-2"], deletedSubscriptionIds);
         var stored = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
         Assert.Null(stored.WiseWebhookId);
         Assert.Null(stored.WiseWebhookToken);
         Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, registered.WiseWebhookToken!));
-        await using var ctx = _database.Factory.CreateContext();
-        Assert.Empty(await ctx.SepaStoreWebhooks.Where(w => w.StoreId == storeId).ToListAsync());
+        await using (var ctx = _database.Factory.CreateContext())
+            Assert.Empty(await ctx.SepaStoreWebhooks.Where(w => w.StoreId == storeId).ToListAsync());
+
+        // When Wise does not confirm the withdrawal, the answer does not claim it
+        refuseDelete = true;
+        var notWithdrawn = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal(409, notWithdrawn.StatusCode);
+        var detail = Assert.IsType<ProblemDetails>(notWithdrawn.Value).Detail;
+        Assert.DoesNotContain("has been withdrawn", detail);
+        Assert.Contains("was not confirmed", detail);
+        Assert.Equal(["sub-2"], deletedSubscriptionIds);
+    }
+
+    [Fact]
+    public async Task RegisterWiseWebhook_AfterAnInterruptedReplacement_WithdrawsTheSubscriptionItLeftBehind()
+    {
+        var configService = new FaultySaveConfigService(_database.Factory);
+        const string storeId = "wise-webhook-interrupted";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Interrupted",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-interrupted-12345",
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var created = 0;
+        var failCreate = false;
+        var deletedSubscriptionPaths = new List<string>();
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Interrupted"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+                return failCreate
+                    ? new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                    : JsonOk($"{{\"id\":\"sub-{++created}\"}}");
+            if (req.Method == HttpMethod.Delete && path.Contains("/subscriptions/"))
+            {
+                deletedSubscriptionPaths.Add(path);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        async Task<SepaBackendCredentials> StoredAsync()
+            => configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal("sub-1", (await StoredAsync()).WiseWebhookId);
+        Assert.Null((await StoredAsync()).WiseRetiringWebhooks);
+
+        // A replacement gets as far as its first save and then stops for good
+        // (here: Wise refuses and the previous state cannot be put back - a
+        // process that is stopped at that point leaves the same behind). The
+        // store names no subscription as registered, but it has kept the
+        // record of the one that was being replaced
+        failCreate = true;
+        configService.Plan(SaveOutcome.Saved, SaveOutcome.FailsBeforeCommit);
+        await Assert.ThrowsAsync<TimeoutException>(() => controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        configService.Reset();
+        failCreate = false;
+        var interrupted = await StoredAsync();
+        Assert.Null(interrupted.WiseWebhookId);
+        Assert.Equal(["777:sub-1"], interrupted.WiseRetiringWebhooks!);
+        Assert.Empty(deletedSubscriptionPaths);
+
+        // The next registration withdraws it along the way and drops the record
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        var deletedPath = Assert.Single(deletedSubscriptionPaths);
+        Assert.Contains("/profiles/777/", deletedPath);
+        Assert.EndsWith("/sub-1", deletedPath);
+        var recovered = await StoredAsync();
+        Assert.Equal("sub-2", recovered.WiseWebhookId);
+        Assert.Null(recovered.WiseRetiringWebhooks);
+
+        // An ordinary replacement leaves no record behind either
+        Assert.IsType<OkObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.EndsWith("/sub-2", deletedSubscriptionPaths[^1]);
+        Assert.Equal(2, deletedSubscriptionPaths.Count);
+        Assert.Null((await StoredAsync()).WiseRetiringWebhooks);
     }
 
     [Fact]
@@ -1099,6 +1207,34 @@ public class WiseIsolationTests : IAsyncLifetime
         await configService.SaveSettingsAsync(FirstTime("First"));
         await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => configService.SaveSettingsAsync(FirstTime("Second")));
         Assert.Equal("First", (await configService.GetSettingsAsync(storeId + "-new"))!.Beneficiary);
+
+        // ... also when the first one's insert is not committed yet, so the
+        // second finds no row and inserts as well: the same conflict, not a
+        // bare database error
+        var racingStore = storeId + "-racing";
+        await using (var other = _database.Factory.CreateContext())
+        {
+            // The context retries on failure, so a transaction of the test's
+            // own has to run inside its execution strategy.
+            await other.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                await using var uncommitted = await other.Database.BeginTransactionAsync();
+                var theirRow = FirstTime("Theirs");
+                theirRow.StoreId = racingStore;
+                other.SepaStoreSettings.Add(theirRow);
+                await other.SaveChangesAsync();
+
+                var myRow = FirstTime("Mine");
+                myRow.StoreId = racingStore;
+                var racing = configService.SaveSettingsAsync(myRow);
+                await Task.Delay(300);
+                Assert.False(racing.IsCompleted);
+
+                await uncommitted.CommitAsync();
+                await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => racing);
+            });
+        }
+        Assert.Equal("Theirs", (await configService.GetSettingsAsync(racingStore))!.Beneficiary);
     }
 
     [Fact]

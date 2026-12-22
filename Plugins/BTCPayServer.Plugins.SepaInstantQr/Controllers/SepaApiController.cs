@@ -470,6 +470,7 @@ public class SepaApiController : ControllerBase
                     // Recorded after all - carry on as the success it is.
                     break;
                 case false:
+                    var withdrawn = true;
                     try
                     {
                         await _revolutApiClient.DeleteWebhookAsync(credentials, subscription.Id, CancellationToken.None);
@@ -477,15 +478,17 @@ public class SepaApiController : ControllerBase
                     catch
                     {
                         // The unsaved subscription points at a token that routes nowhere.
+                        withdrawn = false;
                     }
 
                     // Refused because another writer changed the settings: what
                     // is saved now is that writer's, not "the previous setup".
                     if (saveFailure is DbUpdateConcurrencyException)
-                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Revolut"));
+                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Revolut", "Revolut Business", withdrawn));
 
                     return Problem(statusCode: 500,
-                        detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                        detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again."
+                                + (withdrawn ? string.Empty : UnwithdrawnSubscriptionNote("Revolut Business")));
                 default:
                     // Neither generation can be confirmed, so nothing is
                     // withdrawn: an extra subscription only delivers to a
@@ -840,7 +843,19 @@ public class SepaApiController : ControllerBase
         // registration is recorded, the store reads as "no webhook registered"
         // (polling carries on) instead of naming a subscription whose route is
         // gone.
-        var pendingCredentials = credentials with { WiseWebhookId = null, WiseWebhookToken = token };
+        // The subscriptions to withdraw once the new one is recorded - the one
+        // being replaced and any that an earlier, interrupted replacement left
+        // behind - are saved with this state: the store no longer names the
+        // old subscription as registered, but it does not forget it either.
+        var retiring = ParseWiseRetiringWebhooks(credentials.WiseRetiringWebhooks);
+        if (!string.IsNullOrWhiteSpace(previousWebhookId))
+            retiring.Add((previousProfileId ?? profileContext.ProfileId, previousWebhookId!));
+        var pendingCredentials = credentials with
+        {
+            WiseWebhookId = null,
+            WiseWebhookToken = token,
+            WiseRetiringWebhooks = FormatWiseRetiringWebhooks(retiring),
+        };
         _configService.ApplyCredentials(settings, pendingCredentials);
         await _configService.SaveSettingsWithWebhookAsync(
             settings, WiseSource.BackendId, token, externalWebhookId: null, cancellationToken);
@@ -891,6 +906,7 @@ public class SepaApiController : ControllerBase
                     // Recorded after all - carry on as the success it is.
                     break;
                 case false:
+                    var withdrawn = true;
                     try
                     {
                         await _wiseApiClient.DeleteWebhookSubscriptionAsync(
@@ -899,13 +915,14 @@ public class SepaApiController : ControllerBase
                     catch
                     {
                         // The route is put back below, so the unsaved subscription cannot reach the store.
+                        withdrawn = false;
                     }
 
                     // Refused because another writer changed the settings: what
                     // is saved now is that writer's, and nothing is put back
                     // over it.
                     if (saveFailure is DbUpdateConcurrencyException)
-                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise"));
+                        return Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise", "Wise", withdrawn));
 
                     try
                     {
@@ -937,13 +954,15 @@ public class SepaApiController : ControllerBase
                         {
                             return SameValue(storedNow.WiseWebhookToken, token) && SameValue(storedNow.WiseWebhookId, null)
                                 ? Problem(statusCode: 500,
-                                    detail: "Wise accepted the webhook, but it could not be saved, and the previous webhook setup could not be put back. The store now has no Wise webhook registered (polling carries on); register it again.")
-                                : Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise"));
+                                    detail: "Wise accepted the webhook, but it could not be saved, and the previous webhook setup could not be put back. The store now has no Wise webhook registered (polling carries on); register it again."
+                                            + (withdrawn ? string.Empty : UnwithdrawnSubscriptionNote("Wise")))
+                                : Problem(statusCode: 409, detail: OvertakenRegistrationDetail("Wise", "Wise", withdrawn));
                         }
                     }
 
                     return Problem(statusCode: 500,
-                        detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                        detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again."
+                                + (withdrawn ? string.Empty : UnwithdrawnSubscriptionNote("Wise")));
                 default:
                     // Neither generation can be confirmed, so nothing is
                     // withdrawn and nothing is put back: the database holds
@@ -970,22 +989,64 @@ public class SepaApiController : ControllerBase
                 CancellationToken.None);
         }
 
-        if (!string.IsNullOrWhiteSpace(previousWebhookId)
-            && !string.Equals(previousWebhookId, subscription.Id, StringComparison.Ordinal))
+        if (retiring.Count > 0)
         {
+            foreach (var (retiringProfileId, retiringId) in retiring)
+            {
+                if (string.Equals(retiringId, subscription.Id, StringComparison.Ordinal))
+                    continue;
+
+                try
+                {
+                    await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                        credentials, retiringProfileId, retiringId, CancellationToken.None);
+                }
+                catch
+                {
+                    // Best-effort cleanup of replaced subscription.
+                }
+            }
+
+            // The withdrawal is attempted once, like every other one, so the
+            // record goes whatever Wise answered.
             try
             {
-                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
-                    credentials, previousProfileId ?? profileContext.ProfileId, previousWebhookId!, CancellationToken.None);
+                _configService.ApplyCredentials(
+                    settings, _configService.GetCredentials(settings) with { WiseRetiringWebhooks = null });
+                await _configService.SaveSettingsAsync(settings, CancellationToken.None);
             }
             catch
             {
-                // Best-effort cleanup of replaced subscription.
+                // The record stays; the next registration works it off again.
             }
         }
 
         return Ok(Map(settings));
     }
+
+    /// <summary>Reads <see cref="SepaBackendCredentials.WiseRetiringWebhooks"/>; entries that do not parse are dropped.</summary>
+    internal static List<(long ProfileId, string SubscriptionId)> ParseWiseRetiringWebhooks(string[]? entries)
+    {
+        var parsed = new List<(long, string)>();
+        foreach (var entry in entries ?? [])
+        {
+            var separator = entry?.IndexOf(':') ?? -1;
+            if (separator > 0
+                && long.TryParse(entry![..separator], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var profileId)
+                && profileId > 0
+                && entry[(separator + 1)..] is { Length: > 0 } subscriptionId
+                && !parsed.Contains((profileId, subscriptionId)))
+                parsed.Add((profileId, subscriptionId));
+        }
+        return parsed;
+    }
+
+    internal static string[]? FormatWiseRetiringWebhooks(IReadOnlyCollection<(long ProfileId, string SubscriptionId)> retiring)
+        => retiring.Count == 0
+            ? null
+            : retiring.Select(r => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{r.ProfileId}:{r.SubscriptionId}"))
+                .Distinct(StringComparer.Ordinal).ToArray();
 
     [HttpDelete("wise/webhook")]
     [SerializeStoreWrites]
@@ -1351,8 +1412,18 @@ public class SepaApiController : ControllerBase
     private static bool SameValue(string? left, string? right)
         => string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.Ordinal);
 
-    private static string OvertakenRegistrationDetail(string provider)
-        => $"{provider} accepted the webhook, but the settings of this store were changed by another request in the meantime. The webhook from this request was not saved and has been withdrawn. Read the settings again and register it again if it is still needed.";
+    /// <summary>
+    /// What a registration answers when another writer changed the settings
+    /// under it. Says what happened to the subscription it created: withdrawn,
+    /// or - when the provider did not confirm that - still to be removed by hand.
+    /// </summary>
+    internal static string OvertakenRegistrationDetail(string provider, string console, bool withdrawn)
+        => $"{provider} accepted the webhook, but the settings of this store were changed by another request in the meantime. The webhook from this request was not saved"
+           + (withdrawn ? " and has been withdrawn." : "." + UnwithdrawnSubscriptionNote(console))
+           + " Read the settings again and register it again if it is still needed.";
+
+    private static string UnwithdrawnSubscriptionNote(string console)
+        => $" Withdrawing the unsaved subscription was not confirmed: check in {console} that it is gone and remove it if it is not.";
 
     private const string MissingBaseUrlDetail =
         "No public HTTPS address of this server is approved for webhooks. Set the Base URL in Server Settings > Branding.";

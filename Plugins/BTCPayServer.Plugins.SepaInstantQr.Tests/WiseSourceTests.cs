@@ -200,4 +200,22 @@ public class WiseSourceTests
         Controllers.SepaApiController.WithWiseEnvironment(unregistered, "SANDBOX", out var retiredWithoutWebhook);
         Assert.False(retiredWithoutWebhook);
     }
+
+    [Fact]
+    public void The_record_of_wise_subscriptions_to_withdraw_survives_storage_and_drops_what_does_not_parse()
+    {
+        var stored = BTCPayServer.Plugins.SepaInstantQr.Controllers.SepaApiController.FormatWiseRetiringWebhooks(
+            [(777, "sub-1"), (778, "c0ffee:with-colon"), (777, "sub-1")]);
+        Assert.Equal(["777:sub-1", "778:c0ffee:with-colon"], stored!);
+        Assert.Equal(
+            [(777L, "sub-1"), (778L, "c0ffee:with-colon")],
+            BTCPayServer.Plugins.SepaInstantQr.Controllers.SepaApiController.ParseWiseRetiringWebhooks(stored));
+
+        Assert.Null(BTCPayServer.Plugins.SepaInstantQr.Controllers.SepaApiController.FormatWiseRetiringWebhooks([]));
+        Assert.Empty(BTCPayServer.Plugins.SepaInstantQr.Controllers.SepaApiController.ParseWiseRetiringWebhooks(null));
+        Assert.Equal(
+            [(777L, "sub-1")],
+            BTCPayServer.Plugins.SepaInstantQr.Controllers.SepaApiController.ParseWiseRetiringWebhooks(
+                ["", "no-separator", ":sub", "abc:sub", "-5:sub", "0:sub", "777:", "777:sub-1", "777:sub-1"]));
+    }
 }

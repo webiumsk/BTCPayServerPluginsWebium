@@ -118,8 +118,15 @@
   one BTCPay process writes of a store already ran one at a time; a writer in a
   second process on the same database is now refused with 409 (an error
   message on the settings page) instead of overwriting a webhook replacement
-  or removal made in the meantime. A webhook registration that loses this way
-  withdraws the subscription it has just created.
+  or removal made in the meantime; so is the second of two first saves that
+  race for creating a store's settings. A webhook registration that loses this
+  way withdraws the subscription it has just created, and says so only when
+  the provider confirmed it - otherwise the answer asks to check the
+  provider's console.
+- A Wise webhook replacement records the subscription it replaces before the
+  new one is created. If the replacement stops half-way (the process is
+  stopped), the next registration withdraws the leftover subscription as well
+  instead of leaving it for the Wise console.
 - Polling runs one loop per backend. A slow or unreachable provider delays
   only the stores of that backend; Fio and NOP stores keep their cadence
   during a Wise or Revolut outage.
@@ -143,6 +150,10 @@
     registration can still end up naming a subscription that was withdrawn.
     Polling keeps settling payments in that case; register the webhook again
     if confirmations are no longer near-instant.
+  - Removing a webhook or switching the confirmation backend does not stop a
+    delivery that is already being processed: it can still settle the payment
+    it reports, after the same checks against the bank and the invoice as any
+    other.
   - Generating a new Wise SCA key replaces the stored one immediately. Upload
     the new public key to Wise right away - until then statement reads that
     need SCA fail.

@@ -277,7 +277,8 @@ Settings writes of one store run one at a time inside a BTCPay process. Should
 a second process work on the same database, a save only applies to the
 settings as its writer read them: the write that lost is refused with 409
 (an error message on the settings page) instead of overwriting or withdrawing
-what the other one set up.
+what the other one set up. That includes two first saves of a store that race
+for creating its settings.
 
 ## Development
 
