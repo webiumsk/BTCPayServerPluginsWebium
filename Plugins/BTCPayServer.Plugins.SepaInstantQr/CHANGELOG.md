@@ -13,6 +13,10 @@
     `Wise API returned 401 for webhook subscriptions (invalid_token).`. Only a
     value shaped like a code is taken from the error body - its text can
     repeat the API token or the webhook address and is left out.
+  - Seen live with this version: Wise answered `403` (`unauthorized`) to the
+    webhook registration for a token that passed the backend test, and
+    accepted it for a full access token of the same account. README notes
+    which token the webhook needs.
 
 ## 0.9.0.2 - unreleased
 

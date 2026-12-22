@@ -306,6 +306,13 @@ the BTCPay log - look there when a panel in front of the API shows only a
 server error: `docker logs <btcpay container> 2>&1 | grep "SEPA Instant QR:"`.
 Polling carries on without a webhook.
 
+Wise token and webhooks: reading (profiles, balances, statements) works with a
+read-only API token, registering the webhook does not. Seen live: with the
+first token Wise answered `403` (`unauthorized`) to the webhook registration
+while the backend test passed; with a full access token of the same account
+the registration went through. A store that keeps a read-only token is
+confirmed by polling alone.
+
 ## Development
 
 ```bash
