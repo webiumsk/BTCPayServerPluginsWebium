@@ -280,6 +280,14 @@ settings as its writer read them: the write that lost is refused with 409
 what the other one set up. That includes two first saves of a store that race
 for creating its settings.
 
+Wise access: the backend needs profiles, balances and balance statements of
+the token's profile. Account details are optional - Wise can refuse them (`403`,
+seen with a personal token of an EEA account), and the receiving IBAN is then
+verified from the balance statement alone. With several profiles on one token and no
+account details to tell them apart, the business profile is used unless a
+Profile ID is set. `POST /test` names the request Wise refused; whether Wise
+serves balance statements to a given token is only known from a passing test.
+
 ## Development
 
 ```bash

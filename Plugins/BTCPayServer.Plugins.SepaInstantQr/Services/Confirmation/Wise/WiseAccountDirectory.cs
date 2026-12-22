@@ -3,6 +3,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -15,12 +17,18 @@ public sealed record WiseProfileContext(
     string ProfileType,
     string ProfileName,
     IReadOnlyList<WiseBalanceInfo> Balances,
-    IReadOnlyList<WiseAccountDetailInfo> AccountDetails);
+    IReadOnlyList<WiseAccountDetailInfo> AccountDetails,
+    // Wise refused this token the profile's account details (403). The
+    // receiving IBAN is then known from the balance statement alone.
+    bool AccountDetailsRefused = false);
 
 /// <summary>
 /// Resolves and briefly caches the authenticated Wise profile, its STANDARD
 /// balances, and its live bank account details (IBANs) from Wise's API.
-/// Never infers receiving IBANs from store configuration.
+/// Never infers receiving IBANs from store configuration. A token Wise does
+/// not let read account details (personal tokens of EEA/UK accounts) still
+/// resolves: the profile is then picked without them and the receiving IBAN
+/// has to come from the balance statement.
 /// </summary>
 public class WiseAccountDirectory
 {
@@ -54,13 +62,15 @@ public class WiseAccountDirectory
 
         WiseProfileInfo? selectedProfile = null;
         IReadOnlyList<WiseAccountDetailInfo>? selectedDetails = null;
+        var selectedDetailsRefused = false;
 
         if (credentials.WiseProfileId is > 0)
         {
             selectedProfile = profiles.FirstOrDefault(p => p.Id == credentials.WiseProfileId.Value);
             if (selectedProfile is null)
                 return null;
-            selectedDetails = await _client.GetAccountDetailsAsync(credentials, selectedProfile.Id, cancellationToken);
+            selectedDetails = await ReadAccountDetailsAsync(credentials, selectedProfile.Id, cancellationToken);
+            selectedDetailsRefused = selectedDetails is null;
         }
         else
         {
@@ -77,17 +87,23 @@ public class WiseAccountDirectory
 
             foreach (var candidate in ordered)
             {
-                var details = await _client.GetAccountDetailsAsync(credentials, candidate.Id, cancellationToken);
+                var details = await ReadAccountDetailsAsync(credentials, candidate.Id, cancellationToken);
                 if (normalizedStoreIban is not null
+                    && details is not null
                     && details.Any(d => string.Equals(d.Iban, normalizedStoreIban, StringComparison.Ordinal)))
                 {
                     selectedProfile = candidate;
                     selectedDetails = details;
+                    selectedDetailsRefused = false;
                     break;
                 }
 
-                selectedProfile ??= candidate;
-                selectedDetails ??= details;
+                if (selectedProfile is null)
+                {
+                    selectedProfile = candidate;
+                    selectedDetails = details;
+                    selectedDetailsRefused = details is null;
+                }
             }
         }
 
@@ -100,7 +116,8 @@ public class WiseAccountDirectory
             selectedProfile.Type,
             selectedProfile.Name,
             balances,
-            selectedDetails ?? []);
+            selectedDetails ?? [],
+            selectedDetailsRefused);
 
         if (_cache.Count > 256)
         {
@@ -115,6 +132,23 @@ public class WiseAccountDirectory
     }
 
     /// <summary>
+    /// The profile's account details, or null when Wise refuses them to this
+    /// token (403). Any other failure is the caller's to report.
+    /// </summary>
+    private async Task<IReadOnlyList<WiseAccountDetailInfo>?> ReadAccountDetailsAsync(
+        SepaBackendCredentials credentials, long profileId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _client.GetAccountDetailsAsync(credentials, profileId, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Resolves the live verified receiving IBAN for a given currency/balance from
     /// Wise's statement.json bankDetails or live /account-details response. Never
     /// infers an IBAN from store config and never dilutes an authoritative
@@ -124,20 +158,25 @@ public class WiseAccountDirectory
         WiseProfileContext context,
         long balanceId,
         string currency,
-        string? statementBankDetailsIban,
+        IReadOnlyList<string> statementIbans,
         string? expectedRequestIban)
     {
-        // When statement.json itself reports bankDetails.iban for this exact
-        // balanceId, treat it as authoritative - never mix in other balances' IBANs.
-        if (IbanValidator.IsValid(statementBankDetailsIban))
-            return IbanValidator.Normalize(statementBankDetailsIban!);
-
-        if (string.IsNullOrWhiteSpace(currency))
-            return null;
-
         var normalizedExpected = IbanValidator.IsValid(expectedRequestIban)
             ? IbanValidator.Normalize(expectedRequestIban!)
             : null;
+
+        // When statement.json itself names the IBANs of this exact balanceId,
+        // treat them as authoritative - never mix in other balances' IBANs. A
+        // balance can have several; the expected one counts when it is among them.
+        if (statementIbans.Count > 0)
+        {
+            return normalizedExpected is not null && statementIbans.Contains(normalizedExpected, StringComparer.Ordinal)
+                ? normalizedExpected
+                : statementIbans[0];
+        }
+
+        if (string.IsNullOrWhiteSpace(currency))
+            return null;
 
         var currencyMatches = context.AccountDetails
             .Where(d => !string.IsNullOrEmpty(d.Currency)

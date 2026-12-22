@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0.1 - unreleased
+
+- Wise with a token that may not read account details:
+  - Seen on a live EEA account: Wise answers `403` (no SCA challenge) on
+    `GET /v1/profiles/{id}/account-details` for a personal API token, while
+    profiles and balances are served. This used to fail the whole backend with
+    "Wise denied access (403 Forbidden)". The profile is now picked without
+    account details - the configured Profile ID, else the business profile
+    first - and the receiving IBAN is verified from the balance statement alone.
+  - The statement's `bankDetails` is read in two shapes: an object with `iban`,
+    and a list of bank details whose `accountNumbers` carry an entry of type
+    `IBAN`. A balance with several IBANs verifies a payment when the IBAN the
+    payment was requested for is among them. Wise documents the field only as
+    "object or null"; the list shape is not confirmed against a live statement
+    yet.
+  - "Test confirmation backend" names the request Wise refused (balances,
+    account details, balance statements) instead of pointing at the token and
+    the SCA key for all of them. When Wise names no receiving IBAN at all, the
+    test says so and lists the property names (no values) of the statement's
+    `bankDetails`, so a shape this version does not read can be reported.
+  - Still open for such a token: whether Wise serves the balance statement
+    after the SCA signature. A passing test remains the check.
+
 ## 0.9.0.0 - unreleased
 
 - Pluggable confirmation foundation:

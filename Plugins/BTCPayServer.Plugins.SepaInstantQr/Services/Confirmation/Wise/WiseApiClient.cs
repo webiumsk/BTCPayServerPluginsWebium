@@ -32,6 +32,22 @@ public sealed class WiseScaRequiredException : Exception
 }
 
 /// <summary>
+/// A Wise API call that came back with an error status. Names the kind of
+/// request Wise refused, so a message can tell a refused balance read from a
+/// refused statement instead of blaming the token for both.
+/// </summary>
+public sealed class WiseApiException : HttpRequestException
+{
+    public WiseApiException(HttpStatusCode statusCode, string operation)
+        : base($"Wise API returned {(int)statusCode} for {operation}.", null, statusCode)
+    {
+        Operation = operation;
+    }
+
+    public string Operation { get; }
+}
+
+/// <summary>
 /// Thin HTTP client for the Wise Business / Platform API (Bearer API token
 /// authentication + automatic RSA-SHA256 SCA challenge-response on balance
 /// statements). Supports both PROD and SANDBOX hosts.
@@ -40,6 +56,13 @@ public partial class WiseApiClient
 {
     public const string ProdBaseUrl = "https://api.wise.com";
     public const string SandboxBaseUrl = "https://api.wise-sandbox.com";
+
+    // What a failed request was reading, as it appears in a message to the merchant.
+    public const string ProfilesOperation = "profiles";
+    public const string BalancesOperation = "balances";
+    public const string AccountDetailsOperation = "account details";
+    public const string StatementsOperation = "balance statements";
+    public const string SubscriptionsOperation = "webhook subscriptions";
 
     [GeneratedRegex("^[A-Za-z0-9_-]{1,128}$")]
     private static partial Regex SafeIdPattern();
@@ -76,11 +99,11 @@ public partial class WiseApiClient
         JsonDocument doc;
         try
         {
-            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v2/profiles", null, allowScaRetry: false, cancellationToken);
+            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v2/profiles", null, ProfilesOperation, allowScaRetry: false, cancellationToken);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
-            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v1/profiles", null, allowScaRetry: false, cancellationToken);
+            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v1/profiles", null, ProfilesOperation, allowScaRetry: false, cancellationToken);
         }
 
         using (doc)
@@ -115,7 +138,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v4/profiles/{safeProfileId}/balances?types=STANDARD",
-            null, allowScaRetry: false, cancellationToken);
+            null, BalancesOperation, allowScaRetry: false, cancellationToken);
 
         var balances = new List<WiseBalanceInfo>();
         if (doc.RootElement.ValueKind != JsonValueKind.Array)
@@ -145,7 +168,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v1/profiles/{safeProfileId}/account-details",
-            null, allowScaRetry: false, cancellationToken);
+            null, AccountDetailsOperation, allowScaRetry: false, cancellationToken);
 
         return ParseAccountDetails(doc.RootElement);
     }
@@ -197,7 +220,7 @@ public partial class WiseApiClient
         var end = Uri.EscapeDataString(intervalEndUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
         var path = $"/v1/profiles/{safeProfileId}/balance-statements/{safeBalanceId}/statement.json?currency={cleanCurrency}&intervalStart={start}&intervalEnd={end}&type=COMPACT";
 
-        return SendJsonAsync(credentials, HttpMethod.Get, path, null, allowScaRetry: true, cancellationToken);
+        return SendJsonAsync(credentials, HttpMethod.Get, path, null, StatementsOperation, allowScaRetry: true, cancellationToken);
     }
 
     public async Task<WiseWebhookSubscription> CreateWebhookSubscriptionAsync(
@@ -220,7 +243,7 @@ public partial class WiseApiClient
 
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Post, $"/v3/profiles/{safeProfileId}/subscriptions",
-            payload, allowScaRetry: false, cancellationToken);
+            payload, SubscriptionsOperation, allowScaRetry: false, cancellationToken);
 
         var id = GetString(doc.RootElement, "id");
         if (string.IsNullOrWhiteSpace(id))
@@ -239,7 +262,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v3/profiles/{safeProfileId}/subscriptions",
-            null, allowScaRetry: false, cancellationToken);
+            null, SubscriptionsOperation, allowScaRetry: false, cancellationToken);
 
         var ids = new List<string>();
         if (doc.RootElement.ValueKind != JsonValueKind.Array)
@@ -276,7 +299,7 @@ public partial class WiseApiClient
         if (response.StatusCode == HttpStatusCode.NotFound)
             return;
         if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"Wise API returned {(int)response.StatusCode}.", null, response.StatusCode);
+            throw new WiseApiException(response.StatusCode, SubscriptionsOperation);
     }
 
     private async Task<JsonDocument> SendJsonAsync(
@@ -284,6 +307,7 @@ public partial class WiseApiClient
         HttpMethod method,
         string pathAndQuery,
         string? bodyJson,
+        string operation,
         bool allowScaRetry,
         CancellationToken cancellationToken)
     {
@@ -307,23 +331,18 @@ public partial class WiseApiClient
                     "Wise rejected the SCA RSA signature (403). Verify that the current SEPA SCA public key is uploaded in Wise -> Settings -> API tokens -> Manage public keys.");
             }
 
-            return await ReadJsonOrThrowAsync(retryResponse, cancellationToken);
+            return await ReadJsonOrThrowAsync(retryResponse, operation, cancellationToken);
         }
 
-        return await ReadJsonOrThrowAsync(response, cancellationToken);
+        return await ReadJsonOrThrowAsync(response, operation, cancellationToken);
     }
 
     private static async Task<JsonDocument> ReadJsonOrThrowAsync(
-        HttpResponseMessage response, CancellationToken cancellationToken)
+        HttpResponseMessage response, string operation, CancellationToken cancellationToken)
     {
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
-        {
-            throw new HttpRequestException(
-                $"Wise API returned {(int)response.StatusCode}.",
-                null,
-                response.StatusCode);
-        }
+            throw new WiseApiException(response.StatusCode, operation);
 
         return JsonDocument.Parse(raw);
     }

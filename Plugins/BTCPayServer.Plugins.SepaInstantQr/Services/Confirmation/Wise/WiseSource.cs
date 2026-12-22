@@ -111,20 +111,22 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             // to resolve to the store IBAN.
             var now = UtcNow();
             string? resolvedIban = null;
+            string? bankDetailsShape = null;
             var ibanConfirmed = false;
             foreach (var probeBalance in matchingBalances.Take(MaxTestProbeBalances))
             {
-                string? statementIban;
+                IReadOnlyList<string> statementIbans;
                 using (var statement = await _client.GetBalanceStatementAsync(
                            credentials, context.ProfileId, probeBalance.Id, probeBalance.Currency,
                            now - TimeSpan.FromMinutes(1), now, cancellationToken))
                 {
-                    // Same extractor as live settlement (bankDetails.iban, else request.iban).
-                    statementIban = WiseTransactionProcessor.ExtractStatementIban(statement.RootElement);
+                    // Same extractor as live settlement (bankDetails, else request.iban).
+                    statementIbans = WiseTransactionProcessor.ExtractStatementIbans(statement.RootElement);
+                    bankDetailsShape ??= WiseTransactionProcessor.DescribeBankDetailsShape(statement.RootElement);
                 }
 
                 var balanceIban = WiseAccountDirectory.ResolveVerifiedIban(
-                    context, probeBalance.Id, probeBalance.Currency, statementIban, normalizedStoreIban);
+                    context, probeBalance.Id, probeBalance.Currency, statementIbans, normalizedStoreIban);
                 resolvedIban ??= balanceIban;
                 if (normalizedStoreIban is null)
                     break; // statement access is all that can be checked without a valid store IBAN
@@ -139,8 +141,23 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
 
             if (normalizedStoreIban is not null && !ibanConfirmed)
             {
+                var currencies = string.Join("/", supportedCurrencies);
+                if (resolvedIban is null)
+                {
+                    // Nothing Wise returned names a receiving IBAN. Say where it
+                    // was looked for, so the cause is not mistaken for a wrong IBAN.
+                    var looked = context.AccountDetailsRefused
+                        ? $"Wise does not let this token read account details and the statement names no IBAN (bankDetails: {bankDetailsShape ?? "absent"})"
+                        : $"neither account details nor the statement name one (bankDetails: {bankDetailsShape ?? "absent"})";
+                    return new ConfirmationTestResult(false,
+                        $"Wise {credentials.WiseEnvironment} connected (profile {context.ProfileId}, statements OK), but Wise reports no receiving IBAN for its {currencies} balance: {looked}. Without it the store IBAN {normalizedStoreIban} cannot be verified and automatic settlement would go to manual review.");
+                }
+
+                var otherProfileHint = context.AccountDetailsRefused && credentials.WiseProfileId is not > 0
+                    ? " Wise does not let this token read account details, so the profile was picked without them - if the IBAN belongs to another profile of this token, set its Profile ID."
+                    : "";
                 return new ConfirmationTestResult(false,
-                    $"Wise {credentials.WiseEnvironment} connected (profile {context.ProfileId}, statements OK), but the configured store IBAN {normalizedStoreIban} is not the receiving IBAN Wise reports for its {string.Join("/", supportedCurrencies)} balance{(resolvedIban is null ? "" : $" ({resolvedIban})")}. Automatic settlement would go to manual review.");
+                    $"Wise {credentials.WiseEnvironment} connected (profile {context.ProfileId}, statements OK), but the configured store IBAN {normalizedStoreIban} is not the receiving IBAN Wise reports for its {currencies} balance ({resolvedIban}). Automatic settlement would go to manual review.{otherProfileHint}");
             }
 
             var webhookMode = !string.IsNullOrWhiteSpace(credentials.WiseWebhookId)
@@ -160,8 +177,7 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             {
                 HttpStatusCode.Unauthorized =>
                     "Wise rejected the API token (401 Unauthorized). Check the token and environment (SANDBOX vs PROD).",
-                HttpStatusCode.Forbidden =>
-                    "Wise denied access (403 Forbidden). Check token permissions and EEA/UK SCA RSA public key registration.",
+                HttpStatusCode.Forbidden => ForbiddenMessage(ex),
                 HttpStatusCode.TooManyRequests =>
                     "Wise rate limit reached (429). Wait a moment and test again.",
                 _ => $"Wise API test failed: {ex.Message}",
@@ -173,6 +189,22 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             return new ConfirmationTestResult(false, $"Wise API test failed: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Names the request Wise refused. A 403 that reaches this point is not an
+    /// SCA signature request (those are answered or reported on their own), so
+    /// the message must not send the merchant to the SCA key.
+    /// </summary>
+    internal static string ForbiddenMessage(HttpRequestException ex)
+        => (ex as WiseApiException)?.Operation switch
+        {
+            WiseApiClient.StatementsOperation =>
+                "Wise denied access to balance statements (403 Forbidden). This is not a request for an SCA signature, so the RSA key is not the cause. Wise's API documentation limits balance statements with personal tokens to accounts based in the US, Canada, Australia, New Zealand, Singapore and Malaysia; without statements this backend cannot confirm payments.",
+            { } operation =>
+                $"Wise denied access to {operation} (403 Forbidden). The token is valid but Wise does not let it read {operation} of this profile - check the token's access and, with several profiles, the Profile ID.",
+            null =>
+                "Wise denied access (403 Forbidden). Check token permissions and EEA/UK SCA RSA public key registration.",
+        };
 
     public async Task PollStoreAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
     {
@@ -461,10 +493,10 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
         if (expectedRequestIban is null)
             return;
 
-        // Receiving IBAN is strictly verified from statement.json bankDetails.iban
+        // Receiving IBAN is strictly verified from statement.json bankDetails
         // or Wise's live /account-details API - never inferred from store settings.
         var verifiedCreditorIban = WiseAccountDirectory.ResolveVerifiedIban(
-            context, balanceId, credit.Currency, credit.StatementCreditorIban, expectedRequestIban);
+            context, balanceId, credit.Currency, credit.StatementCreditorIbans, expectedRequestIban);
 
         var confirmation = new ConfirmedPayment(
             Reference: credit.Reference,

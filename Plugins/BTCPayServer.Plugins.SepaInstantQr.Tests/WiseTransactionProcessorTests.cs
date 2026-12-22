@@ -52,7 +52,7 @@ public class WiseTransactionProcessorTests
         Assert.Equal("SEPA2026ABC01", credits[0].Reference);
         Assert.Equal(42.50m, credits[0].Amount);
         Assert.Equal("EUR", credits[0].Currency);
-        Assert.Equal("BE68539007547034", credits[0].StatementCreditorIban);
+        Assert.Equal(["BE68539007547034"], credits[0].StatementCreditorIbans);
 
         Assert.Equal("wise:111:TR-555555", credits[1].BankEventId);
         Assert.Equal("SEPA2026ABC02", credits[1].Reference);
@@ -148,5 +148,41 @@ public class WiseTransactionProcessorTests
         using var doc = JsonDocument.Parse(json);
         var credits = _processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR").ToList();
         Assert.Empty(credits);
+    }
+
+    [Theory]
+    // The shape the parser was written for.
+    [InlineData("""{"bankDetails":{"iban":"BE68 5390 0754 7034"}}""", "BE68539007547034")]
+    // A list of bank details, each with its account numbers by type.
+    [InlineData("""{"bankDetails":[{"accountNumbers":[{"accountType":"IBAN","accountNumber":"BE68 5390 0754 7034"}],"bankCodes":[{"scheme":"Swift/BIC","value":"TRWIBEB1XXX"}]}]}""", "BE68539007547034")]
+    // Several IBANs of one balance stay in Wise's order, each once.
+    [InlineData("""{"bankDetails":[{"accountNumbers":[{"accountType":"iban","accountNumber":"DE89370400440532013000"}]},{"iban":"BE68539007547034"},{"iban":"DE89 3704 0044 0532 0130 00"}]}""", "DE89370400440532013000,BE68539007547034")]
+    // An account number of another type is not an IBAN, whatever it looks like.
+    [InlineData("""{"bankDetails":[{"accountNumbers":[{"accountType":"ACCOUNT_NUMBER","accountNumber":"BE68539007547034"}]}]}""", "")]
+    // request.iban counts only when bankDetails names none.
+    [InlineData("""{"bankDetails":null,"request":{"iban":"BE68539007547034"}}""", "BE68539007547034")]
+    [InlineData("""{"bankDetails":{"iban":"DE89370400440532013000"},"request":{"iban":"BE68539007547034"}}""", "DE89370400440532013000")]
+    [InlineData("""{"bankDetails":"BE68539007547034"}""", "")]
+    [InlineData("""{"transactions":[]}""", "")]
+    public void ExtractStatementIbans_ReadsEveryShapeOfBankDetails(string json, string expected)
+    {
+        using var doc = JsonDocument.Parse(json);
+
+        var ibans = WiseTransactionProcessor.ExtractStatementIbans(doc.RootElement);
+
+        Assert.Equal(expected, string.Join(",", ibans));
+    }
+
+    [Theory]
+    [InlineData("""{"transactions":[]}""", "absent")]
+    [InlineData("""{"bankDetails":null}""", "null")]
+    [InlineData("""{"bankDetails":[]}""", "empty list")]
+    [InlineData("""{"bankDetails":{"accountHolder":"Secret Name","swift":"TRWIBEB1XXX"}}""", "object with accountHolder, swift")]
+    [InlineData("""{"bankDetails":[{"address":{"city":"Brussels"},"deprecated":false},{"x":1}]}""", "list of 2, the first with address, deprecated")]
+    public void DescribeBankDetailsShape_NamesPropertiesButNoValues(string json, string expected)
+    {
+        using var doc = JsonDocument.Parse(json);
+
+        Assert.Equal(expected, WiseTransactionProcessor.DescribeBankDetailsShape(doc.RootElement));
     }
 }

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +14,7 @@ public sealed record WiseCredit(
     string Reference,
     decimal Amount,
     string Currency,
-    string? StatementCreditorIban);
+    IReadOnlyList<string> StatementCreditorIbans);
 
 /// <summary>
 /// Parses Wise balance statement responses (GET /v1/profiles/{profileId}/balance-statements/{balanceId}/statement.json)
@@ -36,7 +37,7 @@ public class WiseTransactionProcessor
         if (root.ValueKind != JsonValueKind.Object)
             yield break;
 
-        var statementIban = ExtractStatementIban(root);
+        var statementIbans = ExtractStatementIbans(root);
         var queryCurrency = root.TryGetProperty("query", out var query) && query.ValueKind == JsonValueKind.Object
             ? GetString(query, "currency")
             : null;
@@ -47,14 +48,14 @@ public class WiseTransactionProcessor
 
         foreach (var tx in transactions.EnumerateArray())
         {
-            var credit = ParseTransaction(tx, balanceId, statementIban, defaultCurrency);
+            var credit = ParseTransaction(tx, balanceId, statementIbans, defaultCurrency);
             if (credit is not null)
                 yield return credit;
         }
     }
 
     private static WiseCredit? ParseTransaction(
-        JsonElement tx, long balanceId, string? statementIban, string? defaultCurrency)
+        JsonElement tx, long balanceId, IReadOnlyList<string> statementIbans, string? defaultCurrency)
     {
         if (tx.ValueKind != JsonValueKind.Object)
             return null;
@@ -86,7 +87,7 @@ public class WiseTransactionProcessor
             ? $"wise:{balanceId}:{referenceNumber}"
             : $"wise:{balanceId}:{ComputeFallbackEventHash(date, amount, currency!, reference)}";
 
-        return new WiseCredit(eventId, reference, amount, currency!, statementIban);
+        return new WiseCredit(eventId, reference, amount, currency!, statementIbans);
     }
 
     private static bool TryReadAmount(
@@ -125,26 +126,95 @@ public class WiseTransactionProcessor
     /// The receiving IBAN a statement names for its balance: bankDetails.iban,
     /// else request.iban. Shared with the backend test so both read it the same way.
     /// </summary>
-    internal static string? ExtractStatementIban(JsonElement root)
+    /// <summary>
+    /// The receiving IBANs a statement names for its own balance, normalized,
+    /// in the order Wise lists them. Wise documents <c>bankDetails</c> only as
+    /// "object or null", so both shapes seen in practice are read: an object
+    /// with <c>iban</c>, and a list of bank details whose <c>accountNumbers</c>
+    /// carry an entry of type IBAN. <c>request.iban</c> counts only when
+    /// bankDetails names none.
+    /// </summary>
+    internal static IReadOnlyList<string> ExtractStatementIbans(JsonElement root)
     {
+        var ibans = new List<string>();
         if (root.ValueKind != JsonValueKind.Object)
-            return null;
+            return ibans;
 
-        if (root.TryGetProperty("bankDetails", out var bankDetails) && bankDetails.ValueKind == JsonValueKind.Object)
+        if (root.TryGetProperty("bankDetails", out var bankDetails))
         {
-            var raw = GetString(bankDetails, "iban");
-            if (IbanValidator.IsValid(raw))
-                return IbanValidator.Normalize(raw!);
+            if (bankDetails.ValueKind == JsonValueKind.Object)
+                AddBankDetailIbans(bankDetails, ibans);
+            else if (bankDetails.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in bankDetails.EnumerateArray())
+                {
+                    if (entry.ValueKind == JsonValueKind.Object)
+                        AddBankDetailIbans(entry, ibans);
+                }
+            }
         }
 
-        if (root.TryGetProperty("request", out var request) && request.ValueKind == JsonValueKind.Object)
-        {
-            var raw = GetString(request, "iban");
-            if (IbanValidator.IsValid(raw))
-                return IbanValidator.Normalize(raw!);
-        }
+        if (ibans.Count == 0
+            && root.TryGetProperty("request", out var request) && request.ValueKind == JsonValueKind.Object)
+            AddIban(GetString(request, "iban"), ibans);
 
-        return null;
+        return ibans;
+    }
+
+    private static void AddBankDetailIbans(JsonElement bankDetail, List<string> ibans)
+    {
+        AddIban(GetString(bankDetail, "iban"), ibans);
+
+        if (!bankDetail.TryGetProperty("accountNumbers", out var numbers) || numbers.ValueKind != JsonValueKind.Array)
+            return;
+
+        foreach (var number in numbers.EnumerateArray())
+        {
+            if (number.ValueKind == JsonValueKind.Object
+                && string.Equals(GetString(number, "accountType"), "IBAN", StringComparison.OrdinalIgnoreCase))
+                AddIban(GetString(number, "accountNumber"), ibans);
+        }
+    }
+
+    private static void AddIban(string? raw, List<string> ibans)
+    {
+        if (!IbanValidator.IsValid(raw))
+            return;
+
+        var normalized = IbanValidator.Normalize(raw!);
+        if (!ibans.Contains(normalized, StringComparer.Ordinal))
+            ibans.Add(normalized);
+    }
+
+    /// <summary>
+    /// The shape of a statement's <c>bankDetails</c> by property names only -
+    /// no values - for a message that has to say why no receiving IBAN was found.
+    /// </summary>
+    internal static string DescribeBankDetailsShape(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("bankDetails", out var bankDetails))
+            return "absent";
+
+        return bankDetails.ValueKind switch
+        {
+            JsonValueKind.Null => "null",
+            JsonValueKind.Object => $"object with {PropertyNames(bankDetails)}",
+            JsonValueKind.Array when bankDetails.GetArrayLength() == 0 => "empty list",
+            JsonValueKind.Array => bankDetails[0].ValueKind == JsonValueKind.Object
+                ? $"list of {bankDetails.GetArrayLength()}, the first with {PropertyNames(bankDetails[0])}"
+                : $"list of {bankDetails.GetArrayLength()}",
+            _ => bankDetails.ValueKind.ToString().ToLowerInvariant(),
+        };
+
+        static string PropertyNames(JsonElement element)
+        {
+            var names = element.EnumerateObject()
+                .Select(p => p.Name)
+                .Where(n => n.Length <= 40 && n.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))
+                .Take(12)
+                .ToList();
+            return names.Count == 0 ? "no properties" : string.Join(", ", names);
+        }
     }
 
     private static string? NormalizeCurrency(string? raw)

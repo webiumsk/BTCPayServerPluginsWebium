@@ -1332,6 +1332,199 @@ public class WiseIsolationTests : IAsyncLifetime
             Assert.Contains(StoreBIban, result.Message);
     }
 
+    // A personal token of an EEA account: Wise answers 403 on account details
+    // (no SCA challenge) while profiles, balances and statements are served.
+    private static WiseSource RefusedAccountDetailsSource(
+        SepaConfigService configService,
+        SepaMatchingService matching,
+        string statementJson,
+        List<string> requestedPaths,
+        SepaIsolationDatabase database,
+        string? refusedPathSuffix = "/account-details")
+    {
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+            if (refusedPathSuffix is not null && path.EndsWith(refusedPathSuffix))
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":444,"type":"PERSONAL","fullName":"Private Person"},{"id":555,"type":"BUSINESS","fullName":"Refused Details Ltd"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":333,"currency":"EUR","type":"STANDARD"}]""");
+            if (path.EndsWith("/statement.json"))
+                return JsonOk(statementJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        return new WiseSource(
+            apiClient, new WiseAccountDirectory(apiClient), new WiseTransactionProcessor(), configService, database.Factory,
+            matching, NullLogger<WiseSource>.Instance);
+    }
+
+    private static string BankDetailsList(params string[] ibans)
+        => "[" + string.Join(",", ibans.Select(iban =>
+            "{\"accountNumbers\":[{\"accountType\":\"IBAN\",\"accountNumber\":\"" + iban + "\"}],\"deprecated\":false}")) + "]";
+
+    [Theory]
+    // The statement names the store IBAN: that alone verifies it.
+    [InlineData("A", true, null)]
+    // One balance with two IBANs: the store's one counts when it is among them.
+    [InlineData("B,A", true, null)]
+    // Another IBAN only: refused, and the profile picked blind is pointed out.
+    [InlineData("B", false, "set its Profile ID")]
+    // No IBAN anywhere: said as such, with the shape Wise sent, not as a wrong IBAN.
+    [InlineData("", false, "Wise reports no receiving IBAN")]
+    public async Task WiseTest_WithAccountDetailsRefused_JudgesByTheStatementAlone(
+        string statementIbans, bool expectedOk, string? expectedInMessage)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "wise-refused-details-" + (statementIbans.Length == 0 ? "none" : statementIbans.Replace(",", "-")),
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Details Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-refused-details-" + statementIbans,
+        });
+
+        var ibans = statementIbans.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(name => name == "A" ? StoreAIban : StoreBIban)
+            .ToArray();
+        var statement = "{\"bankDetails\":" + (ibans.Length == 0 ? "null" : BankDetailsList(ibans)) + ",\"transactions\":[]}";
+        var requested = new List<string>();
+        var source = RefusedAccountDetailsSource(
+            configService,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            statement, requested, _database);
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.Equal(expectedOk, result.Ok);
+        if (expectedInMessage is not null)
+            Assert.Contains(expectedInMessage, result.Message);
+        if (ibans.Length == 0)
+            Assert.Contains("bankDetails: null", result.Message);
+        // Without account details the business profile is the one read.
+        Assert.Contains(requested, path => path.EndsWith("/profiles/555/balances"));
+        Assert.DoesNotContain(requested, path => path.EndsWith("/profiles/444/balances"));
+    }
+
+    [Theory]
+    [InlineData("/balances", "Wise denied access to balances (403 Forbidden)")]
+    [InlineData("/statement.json", "Wise denied access to balance statements (403 Forbidden)")]
+    public async Task WiseTest_NamesTheRequestWiseRefused(string refusedPathSuffix, string expectedMessageStart)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "wise-refused" + refusedPathSuffix.Replace('/', '-').Replace('.', '-'),
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-refused" + refusedPathSuffix,
+        });
+
+        var source = RefusedAccountDetailsSource(
+            configService,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            "{\"transactions\":[]}", [], _database, refusedPathSuffix);
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.False(result.Ok);
+        Assert.StartsWith(expectedMessageStart, result.Message);
+        Assert.DoesNotContain("SCA RSA public key registration", result.Message);
+    }
+
+    [Theory]
+    // The statement names the IBAN the payment was requested for: settled.
+    [InlineData("own", SepaPaymentRequestState.Confirmed)]
+    // It names another one only: never settled on the store's say-so.
+    [InlineData("other", SepaPaymentRequestState.ManualReview)]
+    // It names none, and account details are refused: no evidence of the
+    // receiving account at all, so nothing is recorded.
+    [InlineData("none", SepaPaymentRequestState.ManualReview)]
+    public async Task WisePoll_WithAccountDetailsRefused_SettlesOnlyByTheStatementIban(
+        string statementNames, string expectedState)
+    {
+        var statementNamesStoreIban = statementNames == "own";
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var recorder = new RecordingSpy();
+        var matching = new SepaMatchingService(_database.Factory, recorder, NullLogger<SepaMatchingService>.Instance);
+        var storeId = "wise-poll-refused-details-" + statementNames;
+        var reference = "WISEREFUSED" + statementNames.ToUpperInvariant();
+
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Details Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-poll-refused-" + reference,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        await using (var ctx = _database.Factory.CreateContext())
+        {
+            ctx.SepaPaymentRequests.Add(new SepaPaymentRequest
+            {
+                Reference = reference,
+                ReferenceKind = "E2E",
+                InvoiceId = "inv-" + reference,
+                StoreId = storeId,
+                Backend = WiseSource.BackendId,
+                State = SepaPaymentRequestState.Pending,
+                AmountDue = 30.00m,
+                Currency = "EUR",
+                Iban = StoreAIban,
+                QrPayload = "BCD",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await ctx.SaveChangesAsync();
+        }
+
+        var bankDetails = statementNames switch
+        {
+            "own" => BankDetailsList(StoreBIban, StoreAIban),
+            "other" => BankDetailsList(StoreBIban),
+            _ => "null",
+        };
+        var statement = "{\"bankDetails\":" + bankDetails
+            + ",\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"date\":\"2026-12-21T12:00:00Z\","
+            + "\"amount\":{\"value\":30.00,\"currency\":\"EUR\"},\"referenceNumber\":\"IN-" + reference + "\","
+            + "\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + reference + "\"}}]}";
+        var source = RefusedAccountDetailsSource(configService, matching, statement, [], _database);
+
+        await source.PollStoreAsync(settings, CancellationToken.None);
+
+        Assert.Equal(statementNamesStoreIban ? 1 : 0, recorder.Recorded.Count);
+        await using var verifyCtx = _database.Factory.CreateContext();
+        var stored = await verifyCtx.SepaPaymentRequests.SingleAsync(r => r.Reference == reference);
+        Assert.Equal(expectedState, stored.State);
+    }
+
     private static HttpResponseMessage JsonOk(string json)
         => new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 
