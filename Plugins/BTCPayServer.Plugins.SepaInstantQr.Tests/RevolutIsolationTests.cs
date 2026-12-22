@@ -548,6 +548,7 @@ public class RevolutIsolationTests
 
         var deletedWebhookIds = new List<string>();
         var storedWebhookIdsAtRemoteDelete = new List<string?>();
+        var remoteDeleteHosts = new List<string>();
         var nextAutoWebhook = 0;
         var bank = new RevolutBankStub(req =>
         {
@@ -559,6 +560,7 @@ public class RevolutIsolationTests
             if (req.Method == HttpMethod.Delete && req.RequestUri!.AbsolutePath.StartsWith("/api/2.0/webhooks/"))
             {
                 deletedWebhookIds.Add(req.RequestUri.AbsolutePath["/api/2.0/webhooks/".Length..]);
+                remoteDeleteHosts.Add(req.RequestUri.Host);
                 // What the store has saved at the moment Revolut is asked to withdraw.
                 var stored = config.GetSettingsAsync(Store).GetAwaiter().GetResult();
                 storedWebhookIdsAtRemoteDelete.Add(config.GetCredentials(stored!).RevolutWebhookId);
@@ -624,7 +626,27 @@ public class RevolutIsolationTests
         Assert.Equal(["wh-auto-1", "wh-auto-2"], deletedWebhookIds);
         Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
 
-        // 6. Clear credentials -> removes SepaStoreWebhooks row and resets backend,
+        // 6. Switching the environment retires the webhook registered in the old
+        //    one: the route goes with the save, the subscription is withdrawn in
+        //    the environment that holds it, and the URL stays for a new setup
+        var sandboxRes = Assert.IsType<OkObjectResult>(await api.RegisterRevolutWebhook(
+            Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
+        var sandboxPath = Assert.IsType<Models.SepaSettingsData>(sandboxRes.Value).RevolutWebhookPath!;
+        var movedRes = Assert.IsType<OkObjectResult>(await api.SetRevolutCredentials(
+            Store, new Models.SepaRevolutCredentialsRequest { Environment = "PROD" }, CancellationToken.None));
+        var movedData = Assert.IsType<Models.SepaSettingsData>(movedRes.Value);
+        Assert.Equal("PROD", movedData.RevolutEnvironment);
+        Assert.False(movedData.RevolutWebhookRegistered);
+        Assert.Equal(sandboxPath, movedData.RevolutWebhookPath);
+        Assert.Null(await config.FindWebhookOwnerAsync(RevolutSource.BackendId, sandboxPath.Split('/')[^1]));
+        Assert.Equal(["wh-auto-1", "wh-auto-2", "wh-auto-3"], deletedWebhookIds);
+        Assert.Equal(new Uri(RevolutApiClient.SandboxBaseUrl).Host, remoteDeleteHosts[^1]);
+        Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
+        var storedAfterMove = config.GetCredentials((await config.GetSettingsAsync(Store))!);
+        Assert.Null(storedAfterMove.RevolutWebhookSigningSecret);
+        Assert.True(storedAfterMove.HasRevolutApiKey);
+
+        // 7. Clear credentials -> removes SepaStoreWebhooks row and resets backend,
         //    again local state first
         Assert.IsType<OkObjectResult>(await api.RegisterRevolutWebhook(
             Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
@@ -632,7 +654,8 @@ public class RevolutIsolationTests
         var clearData = Assert.IsType<Models.SepaSettingsData>(clearRes.Value);
         Assert.False(clearData.RevolutApiKeySet);
         Assert.False(clearData.RevolutWebhookRegistered);
-        Assert.Equal(["wh-auto-1", "wh-auto-2", "wh-auto-3"], deletedWebhookIds);
+        Assert.Equal(["wh-auto-1", "wh-auto-2", "wh-auto-3", "wh-auto-4"], deletedWebhookIds);
+        Assert.NotEqual(new Uri(RevolutApiClient.SandboxBaseUrl).Host, remoteDeleteHosts[^1]);
         Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
         await using var ctx = _database.Factory.CreateContext();
         Assert.Empty(await ctx.SepaStoreWebhooks.ToListAsync());

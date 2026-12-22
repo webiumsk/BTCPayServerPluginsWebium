@@ -52,6 +52,10 @@
   - Changing the Wise profile or environment withdraws the webhook registered
     for the old one; polling continues until a new webhook is registered. This
     also holds when the environment is changed through `PUT settings`.
+  - Changing the Revolut environment does the same for a Revolut webhook
+    (registered automatically or by a pasted signing secret), from the settings
+    page, `PUT settings` and `POST revolut/credentials`. The webhook URL stays,
+    so it can be registered again in the new environment.
   - Removing a webhook or clearing credentials saves the local state first and
     only then asks the provider to withdraw the subscription, so a failed save
     leaves the working subscription in place.

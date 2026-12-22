@@ -146,19 +146,25 @@ public class SepaApiController : ControllerBase
         if (error is not null)
             return Problem(statusCode: 400, detail: error);
 
+        // A webhook belongs to the environment it was registered in (same rule
+        // as POST revolut/credentials and POST wise/credentials). Switching the
+        // environment here drops the route with the save and then withdraws the
+        // subscription with the credentials that created it.
+        var routeChanges = new List<SepaWebhookRouteChange>();
+        SepaBackendCredentials? retiredRevolutCredentials = null;
         if (!string.IsNullOrEmpty(request.RevolutEnvironment))
         {
-            var updatedCredentials = _configService.GetCredentials(settings) with
+            var currentCredentials = _configService.GetCredentials(settings);
+            var updatedCredentials = WithRevolutEnvironment(
+                currentCredentials, request.RevolutEnvironment.ToUpperInvariant(), out var webhookRetired);
+            if (webhookRetired)
             {
-                RevolutEnvironment = request.RevolutEnvironment.ToUpperInvariant(),
-            };
+                retiredRevolutCredentials = currentCredentials;
+                routeChanges.Add(new SepaWebhookRouteChange(RevolutSource.BackendId, null, null));
+            }
             _configService.ApplyCredentials(settings, updatedCredentials);
         }
 
-        // Same rule as POST wise/credentials: a Wise webhook belongs to the
-        // environment it was registered in. Switching the environment here
-        // drops the route with the save and then withdraws the subscription
-        // with the credentials that created it.
         SepaBackendCredentials? retiredWiseCredentials = null;
         if (!string.IsNullOrEmpty(request.WiseEnvironment))
         {
@@ -166,18 +172,19 @@ public class SepaApiController : ControllerBase
             var updatedCredentials = WithWiseEnvironment(
                 currentCredentials, request.WiseEnvironment.ToUpperInvariant(), out var webhookRetired);
             if (webhookRetired)
+            {
                 retiredWiseCredentials = currentCredentials;
+                routeChanges.Add(new SepaWebhookRouteChange(WiseSource.BackendId, null, null));
+            }
             _configService.ApplyCredentials(settings, updatedCredentials);
         }
 
-        if (retiredWiseCredentials is not null)
-            await _configService.SaveSettingsWithWebhookAsync(
-                settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
-        else
-            await _configService.SaveSettingsAsync(settings, cancellationToken);
+        await _configService.SaveSettingsWithWebhooksAsync(settings, routeChanges, cancellationToken);
 
         // Straight after the save: the stored credentials no longer name the
-        // subscription, so nothing that fails later may skip its withdrawal.
+        // subscriptions, so nothing that fails later may skip their withdrawal.
+        if (retiredRevolutCredentials is not null)
+            await TryDeleteRemoteRevolutWebhookAsync(retiredRevolutCredentials);
         if (retiredWiseCredentials is not null)
             await TryDeleteRemoteWiseWebhookAsync(storeId, previousIban, retiredWiseCredentials, CancellationToken.None);
 
@@ -321,13 +328,24 @@ public class SepaApiController : ControllerBase
             ? credentials.RevolutWebhookToken
             : SepaConfigService.GenerateWebhookToken();
 
-        _configService.ApplyCredentials(settings, credentials with
+        // A registered webhook does not carry over to another environment: its
+        // route goes with the save, then the subscription is withdrawn with the
+        // credentials that created it. The URL token stays for a new setup.
+        var updated = WithRevolutEnvironment(credentials, env, out var webhookRetired) with
         {
             RevolutApiKey = apiKey,
-            RevolutEnvironment = env,
             RevolutSigningPrivateKeyPem = signingKey,
             RevolutWebhookToken = webhookToken,
-        });
+        };
+        _configService.ApplyCredentials(settings, updated);
+
+        if (webhookRetired)
+        {
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings, RevolutSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+            await TryDeleteRemoteRevolutWebhookAsync(credentials);
+            return Ok(Map(settings));
+        }
 
         await _configService.SaveSettingsAsync(settings, cancellationToken);
         return Ok(Map(settings));
@@ -534,6 +552,25 @@ public class SepaApiController : ControllerBase
         await TryDeleteRemoteRevolutWebhookAsync(credentials);
 
         return Ok(Map(settings));
+    }
+
+    /// <summary>
+    /// Credentials with the Revolut environment set. A webhook set up in
+    /// another environment (auto-registered or by a pasted signing secret) does
+    /// not carry over: its ID and secret are dropped and
+    /// <paramref name="webhookRetired"/> tells the caller to remove the route
+    /// and withdraw the subscription with the previous credentials. The URL
+    /// token is kept so the same URL can be registered in the new environment.
+    /// </summary>
+    internal static SepaBackendCredentials WithRevolutEnvironment(
+        SepaBackendCredentials current, string environment, out bool webhookRetired)
+    {
+        var updated = current with { RevolutEnvironment = environment };
+        webhookRetired = (!string.IsNullOrWhiteSpace(current.RevolutWebhookId) || current.HasRevolutWebhookSecret)
+                         && !string.Equals(current.RevolutEnvironment, environment, StringComparison.OrdinalIgnoreCase);
+        return webhookRetired
+            ? updated with { RevolutWebhookId = null, RevolutWebhookSigningSecret = null }
+            : updated;
     }
 
     /// <summary>

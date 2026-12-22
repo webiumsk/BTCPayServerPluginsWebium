@@ -107,6 +107,9 @@ public class UISepaController : Controller
         }
 
         var settings = await _configService.GetSettingsAsync(storeId) ?? new SepaStoreSettings { StoreId = storeId };
+        // The IBAN as stored: a Wise subscription being withdrawn below belongs
+        // to the profile of this IBAN, not of the one just submitted.
+        var storedIban = settings.Iban;
         settings.Enabled = model.Enabled;
         settings.CountryProfile = model.CountryProfile.ToUpperInvariant();
         settings.Iban = IbanValidator.Normalize(model.Iban);
@@ -143,7 +146,7 @@ public class UISepaController : Controller
             return View(revolutPage);
         }
 
-        var (wiseError, wiseRoute, wiseCleanup) = PrepareWiseSettings(settings, model);
+        var (wiseError, wiseRoute, wiseCleanup) = PrepareWiseSettings(settings, model, storedIban);
         if (wiseError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.WiseApiToken)}", wiseError);
@@ -373,6 +376,37 @@ public class UISepaController : Controller
             ? "SANDBOX"
             : "PROD";
 
+        // Same rule as the Greenfield API: a webhook set up in another
+        // environment is withdrawn instead of staying marked as registered. A
+        // secret pasted in this save is already meant for the new environment
+        // and is handled above.
+        if (route is null)
+        {
+            SepaApiController.WithRevolutEnvironment(credentials, env, out var webhookRetired);
+            if (webhookRetired)
+            {
+                var previousCredentials = credentials;
+                webhookSecret = null;
+                webhookId = null;
+                route = new SepaWebhookRouteChange(RevolutSource.BackendId, null, null);
+                if (previousCredentials.HasRevolutApiKey && !string.IsNullOrWhiteSpace(previousCredentials.RevolutWebhookId))
+                {
+                    remoteCleanup = async () =>
+                    {
+                        try
+                        {
+                            await _revolutApiClient.DeleteWebhookAsync(
+                                previousCredentials, previousCredentials.RevolutWebhookId!, CancellationToken.None);
+                        }
+                        catch
+                        {
+                            // Best-effort cleanup of the webhook left in the old environment.
+                        }
+                    };
+                }
+            }
+        }
+
         if (apiKey != credentials.RevolutApiKey
             || webhookSecret != credentials.RevolutWebhookSigningSecret
             || webhookToken != credentials.RevolutWebhookToken
@@ -394,7 +428,7 @@ public class UISepaController : Controller
 
     /// <summary>Wise counterpart of <see cref="PrepareRevolutSettings"/>.</summary>
     private (string? Error, SepaWebhookRouteChange? Route, Func<Task>? RemoteCleanup) PrepareWiseSettings(
-        SepaStoreSettings settings, SepaSettingsViewModel model)
+        SepaStoreSettings settings, SepaSettingsViewModel model, string? storedIban)
     {
         var credentials = _configService.GetCredentials(settings);
         if (model.ClearWiseCredentials)
@@ -413,7 +447,7 @@ public class UISepaController : Controller
                 settings.ConfirmationBackend = "manual";
 
             return (null, new SepaWebhookRouteChange(WiseSource.BackendId, null, null),
-                () => WithdrawWiseSubscriptionAsync(settings.StoreId, settings.Iban, previousCredentials));
+                () => WithdrawWiseSubscriptionAsync(settings.StoreId, storedIban, previousCredentials));
         }
 
         var apiToken = credentials.WiseApiToken;
@@ -449,7 +483,7 @@ public class UISepaController : Controller
             {
                 _configService.ApplyCredentials(settings, updated with { WiseWebhookId = null, WiseWebhookToken = null });
                 return (null, new SepaWebhookRouteChange(WiseSource.BackendId, null, null),
-                    () => WithdrawWiseSubscriptionAsync(settings.StoreId, settings.Iban, credentials));
+                    () => WithdrawWiseSubscriptionAsync(settings.StoreId, storedIban, credentials));
             }
 
             _configService.ApplyCredentials(settings, updated);

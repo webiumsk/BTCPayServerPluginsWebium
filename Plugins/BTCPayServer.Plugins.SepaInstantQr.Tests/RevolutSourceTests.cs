@@ -316,4 +316,40 @@ public class RevolutSourceTests
         Assert.Equal(ValidIban, cached);
         Assert.Equal(2, calls);
     }
+
+    [Fact]
+    public void Changing_the_revolut_environment_retires_a_registered_webhook_and_keeps_its_url_token()
+    {
+        var auto = new SepaBackendCredentials
+        {
+            RevolutEnvironment = "SANDBOX",
+            RevolutApiKey = "rev_synthetic_api_key_12345",
+            RevolutWebhookId = "wh-sandbox",
+            RevolutWebhookSigningSecret = "whsec_sandbox_1234567890",
+            RevolutWebhookToken = "token-sandbox",
+        };
+
+        var same = Controllers.SepaApiController.WithRevolutEnvironment(auto, "sandbox", out var retiredOnSame);
+        Assert.False(retiredOnSame);
+        Assert.Equal("wh-sandbox", same.RevolutWebhookId);
+        Assert.Equal("whsec_sandbox_1234567890", same.RevolutWebhookSigningSecret);
+
+        var moved = Controllers.SepaApiController.WithRevolutEnvironment(auto, "PROD", out var retiredOnMove);
+        Assert.True(retiredOnMove);
+        Assert.Equal("PROD", moved.RevolutEnvironment);
+        Assert.Null(moved.RevolutWebhookId);
+        Assert.Null(moved.RevolutWebhookSigningSecret);
+        Assert.Equal("token-sandbox", moved.RevolutWebhookToken);
+        Assert.Equal("rev_synthetic_api_key_12345", moved.RevolutApiKey);
+
+        // A webhook set up by hand (signing secret, no subscription ID) belongs to its environment too.
+        var manual = auto with { RevolutWebhookId = null };
+        Assert.Null(Controllers.SepaApiController.WithRevolutEnvironment(manual, "PROD", out var retiredManual).RevolutWebhookSigningSecret);
+        Assert.True(retiredManual);
+
+        // A pre-provisioned URL token alone is not a registered webhook.
+        var tokenOnly = manual with { RevolutWebhookSigningSecret = null };
+        Controllers.SepaApiController.WithRevolutEnvironment(tokenOnly, "PROD", out var retiredTokenOnly);
+        Assert.False(retiredTokenOnly);
+    }
 }
