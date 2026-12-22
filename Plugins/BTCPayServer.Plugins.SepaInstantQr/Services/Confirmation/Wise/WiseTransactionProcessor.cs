@@ -14,7 +14,9 @@ public sealed record WiseCredit(
     string Reference,
     decimal Amount,
     string Currency,
-    IReadOnlyList<string> StatementCreditorIbans);
+    IReadOnlyList<string> StatementCreditorIbans,
+    // The remittance text names more than one payment reference: never settled.
+    bool AmbiguousReference = false);
 
 /// <summary>
 /// Parses Wise balance statement responses (GET /v1/profiles/{profileId}/balance-statements/{balanceId}/statement.json)
@@ -72,7 +74,11 @@ public class WiseTransactionProcessor
             return null;
 
         // Structured payment reference only - never scrape details.description.
-        var reference = GetString(details, "paymentReference")?.Trim();
+        // The field is the remittance text of the transfer: the reference may
+        // stand in it alone or next to the merchant's message, so it is picked
+        // out by its shape; a text of no known shape is taken as a whole.
+        var remittance = GetString(details, "paymentReference")?.Trim();
+        var reference = RemittanceReference.Resolve(remittance, out var ambiguousReference) ?? remittance;
         if (string.IsNullOrWhiteSpace(reference) || reference.Length > 64)
             return null;
 
@@ -87,7 +93,7 @@ public class WiseTransactionProcessor
             ? $"wise:{balanceId}:{referenceNumber}"
             : $"wise:{balanceId}:{ComputeFallbackEventHash(date, amount, currency!, reference)}";
 
-        return new WiseCredit(eventId, reference, amount, currency!, statementIbans);
+        return new WiseCredit(eventId, reference, amount, currency!, statementIbans, ambiguousReference);
     }
 
     private static bool TryReadAmount(

@@ -64,6 +64,7 @@ public class RevolutSource : IPollingConfirmationSource, IWebhookConfirmationSou
 
     public string Id => BackendId;
     public bool RequiresPolling => true;
+    public bool MatchesByRemittanceText => true;
     public TimeSpan PollInterval => TimeSpan.FromSeconds(60);
 
     /// <summary>Overridable clock for deterministic webhook timestamp tests.</summary>

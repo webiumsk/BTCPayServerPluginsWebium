@@ -1525,6 +1525,70 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.Equal(expectedState, stored.State);
     }
 
+    [Theory]
+    // The Slovak codes put the reference in front of the merchant's message,
+    // and a bank may pass the text on in capitals.
+    [InlineData("QR-5f0c1d2e3a4b49c8a7d6e5f401234567 DAKUJEME ZA NAKUP", SepaPaymentRequestState.Confirmed)]
+    [InlineData("PLATBA QR-5F0C1D2E3A4B49C8A7D6E5F401234567", SepaPaymentRequestState.Confirmed)]
+    // A text naming this reference and another one is not guessed at.
+    [InlineData("QR-5f0c1d2e3a4b49c8a7d6e5f401234567 QR-00000000000000000000000000000002", SepaPaymentRequestState.ManualReview)]
+    public async Task WisePoll_FindsTheReferenceInsideTheRemittanceText(string paymentReference, string expectedState)
+    {
+        const string reference = "QR-5f0c1d2e3a4b49c8a7d6e5f401234567";
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var recorder = new RecordingSpy();
+        var matching = new SepaMatchingService(_database.Factory, recorder, NullLogger<SepaMatchingService>.Instance);
+        var storeId = "wise-poll-remittance-" + Math.Abs(paymentReference.GetHashCode());
+
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "SK",
+            Iban = StoreAIban,
+            Beneficiary = "Remittance Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-remittance-" + storeId,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        await using (var ctx = _database.Factory.CreateContext())
+        {
+            ctx.SepaPaymentRequests.Add(new SepaPaymentRequest
+            {
+                Reference = reference,
+                ReferenceKind = "E2E",
+                InvoiceId = "inv-remittance",
+                StoreId = storeId,
+                Backend = WiseSource.BackendId,
+                State = SepaPaymentRequestState.Pending,
+                AmountDue = 30.00m,
+                Currency = "EUR",
+                Iban = StoreAIban,
+                QrPayload = "https://payme.sk/2/m/PME",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await ctx.SaveChangesAsync();
+        }
+
+        var statement = "{\"bankDetails\":" + BankDetailsList(StoreAIban)
+            + ",\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"date\":\"2026-12-21T12:00:00Z\","
+            + "\"amount\":{\"value\":30.00,\"currency\":\"EUR\"},\"referenceNumber\":\"IN-REMITTANCE\","
+            + "\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + paymentReference + "\"}}]}";
+        var source = RefusedAccountDetailsSource(configService, matching, statement, [], _database);
+
+        await source.PollStoreAsync(settings, CancellationToken.None);
+
+        Assert.Equal(expectedState == SepaPaymentRequestState.Confirmed ? 1 : 0, recorder.Recorded.Count);
+        await using var verifyCtx = _database.Factory.CreateContext();
+        var stored = await verifyCtx.SepaPaymentRequests.SingleAsync(r => r.Reference == reference);
+        Assert.Equal(expectedState, stored.State);
+    }
+
     private static HttpResponseMessage JsonOk(string json)
         => new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 

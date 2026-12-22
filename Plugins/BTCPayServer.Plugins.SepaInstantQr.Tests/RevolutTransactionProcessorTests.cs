@@ -167,6 +167,11 @@ public class RevolutTransactionProcessorTests
     [InlineData("QR-00000000000000000000000000000001 /VS1234567890", "QR-00000000000000000000000000000001", true)]
     [InlineData("/VS123/VS456/", "123", true)]
     [InlineData("/VS123/VS123/", "123", false)]
+    // A bank that passes the text on in capitals, or in lower case throughout,
+    // still names the reference as it was issued.
+    [InlineData("PLATBA QR-AB29E346F1D841C8A95A63D857490818 DAKUJEME", "QR-ab29e346f1d841c8a95a63d857490818", false)]
+    [InlineData("qr-ab29e346f1d841c8a95a63d857490818", "QR-ab29e346f1d841c8a95a63d857490818", false)]
+    [InlineData("QR-ab29e346f1d841c8a95a63d857490818 QR-AB29E346F1D841C8A95A63D857490818", "QR-ab29e346f1d841c8a95a63d857490818", false)]
     public void Resolves_references_and_flags_ambiguity(string rawRef, string expectedRef, bool expectedAmbiguous)
     {
         var resolved = RevolutTransactionProcessor.ResolveReference(rawRef, out var ambiguous);

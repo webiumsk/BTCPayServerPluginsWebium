@@ -185,4 +185,26 @@ public class WiseTransactionProcessorTests
 
         Assert.Equal(expected, WiseTransactionProcessor.DescribeBankDetailsShape(doc.RootElement));
     }
+
+    [Theory]
+    // The reference alone, as the EPC code sends it.
+    [InlineData("QR-ab29e346f1d841c8a95a63d857490818", "QR-ab29e346f1d841c8a95a63d857490818", false)]
+    // Leading the merchant's message, as the Slovak codes send it for Wise.
+    [InlineData("QR-ab29e346f1d841c8a95a63d857490818 Dakujeme za nakup v nasej kaviarni na rohu ulice", "QR-ab29e346f1d841c8a95a63d857490818", false)]
+    [InlineData("  PLATBA QR-AB29E346F1D841C8A95A63D857490818  ", "QR-ab29e346f1d841c8a95a63d857490818", false)]
+    // Two references in one text are never guessed between.
+    [InlineData("QR-00000000000000000000000000000001 QR-00000000000000000000000000000002", "QR-00000000000000000000000000000001", true)]
+    // A text of no known shape is the reference as a whole.
+    [InlineData("SEPA2026ABC01", "SEPA2026ABC01", false)]
+    public void ParseStatement_FindsTheReferenceInTheRemittanceText(string paymentReference, string expected, bool ambiguous)
+    {
+        var json = "{\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"amount\":{\"value\":12.5,\"currency\":\"EUR\"},"
+            + "\"referenceNumber\":\"IN-1\",\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + paymentReference + "\"}}]}";
+        using var doc = JsonDocument.Parse(json);
+
+        var credit = Assert.Single(_processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR"));
+
+        Assert.Equal(expected, credit.Reference);
+        Assert.Equal(ambiguous, credit.AmbiguousReference);
+    }
 }

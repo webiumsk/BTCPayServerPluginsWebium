@@ -1,3 +1,8 @@
+using System.Threading;
+using System.Threading.Tasks;
+using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
+using BTCPayServer.Plugins.SepaInstantQr.PaymentHandler;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Qr;
 using Xunit;
 
@@ -125,5 +130,71 @@ public class QrPayloadGoldenTests
         var spd = new SpdPayloadBuilder().Build(new SepaQrRequest(
             "CZ5855000000001265098001", longName, 1m, "1", null));
         Assert.Contains("RN:" + new string('A', 35) + "*", spd);
+    }
+
+    private sealed class StubSource(bool matchesByRemittanceText) : IPaymentConfirmationSource
+    {
+        public string Id => "stub";
+        public bool RequiresPolling => false;
+        public bool MatchesByRemittanceText => matchesByRemittanceText;
+
+        public Task<ConfirmationTestResult> TestAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
+            => Task.FromResult(new ConfirmationTestResult(true, null));
+    }
+
+    private const string Reference = "QR-ab29e346f1d841c8a95a63d857490818";
+
+    [Fact]
+    public void A_bank_that_sees_only_the_message_gets_the_reference_in_it()
+    {
+        var remittanceOnly = new StubSource(matchesByRemittanceText: true);
+        var seesEndToEndId = new StubSource(matchesByRemittanceText: false);
+
+        // The Slovak codes carry the reference as the end-to-end id alone.
+        foreach (IQrPayloadBuilder slovak in new IQrPayloadBuilder[] { new PayMeV2PayloadBuilder(), new PayBySquarePayloadBuilder() })
+        {
+            Assert.Equal(Reference, SepaPaymentMethodHandler.QrMessage(slovak, remittanceOnly, Reference, null));
+            Assert.Equal(Reference, SepaPaymentMethodHandler.QrMessage(slovak, remittanceOnly, Reference, "  "));
+            Assert.Equal(Reference + " Cafe on the corner",
+                SepaPaymentMethodHandler.QrMessage(slovak, remittanceOnly, Reference, " Cafe on the corner "));
+
+            // A bank that reports the end-to-end id, or no backend at all,
+            // leaves the merchant's message as it is.
+            Assert.Equal("Cafe", SepaPaymentMethodHandler.QrMessage(slovak, seesEndToEndId, Reference, "Cafe"));
+            Assert.Null(SepaPaymentMethodHandler.QrMessage(slovak, seesEndToEndId, Reference, null));
+            Assert.Equal("Cafe", SepaPaymentMethodHandler.QrMessage(slovak, null, Reference, "Cafe"));
+        }
+
+        // The EPC and SPD codes already send the reference where the bank shows it.
+        Assert.Equal("Cafe", SepaPaymentMethodHandler.QrMessage(new EpcQrPayloadBuilder(), remittanceOnly, Reference, "Cafe"));
+        Assert.Equal("Cafe", SepaPaymentMethodHandler.QrMessage(new SpdPayloadBuilder(), remittanceOnly, Reference, "Cafe"));
+    }
+
+    [Fact]
+    public void PayMe_sends_the_reference_as_end_to_end_id_and_in_the_message()
+    {
+        var builder = new PayMeV2PayloadBuilder();
+        var message = SepaPaymentMethodHandler.QrMessage(
+            builder, new StubSource(matchesByRemittanceText: true), Reference, "Cafe on the corner");
+
+        var payload = builder.Build(new SepaQrRequest(
+            Iban: "BE68539007547034", Beneficiary: "Cafe Ltd", Amount: 5m, Reference: Reference, Message: message));
+
+        Assert.Contains("&PI=" + Reference + "&", payload);
+        Assert.EndsWith("&MSG=" + Reference + "+Cafe+on+the+corner", payload);
+    }
+
+    [Fact]
+    public void The_reference_survives_the_shortest_message_limit()
+    {
+        // PAY by square cuts the payment note at 60 characters: the reference
+        // leads, so a long merchant message is what gets cut.
+        var message = SepaPaymentMethodHandler.QrMessage(
+            new PayBySquarePayloadBuilder(), new StubSource(matchesByRemittanceText: true), Reference, new string('x', 200))!;
+
+        Assert.Equal(35, Reference.Length);
+        Assert.StartsWith(Reference + " ", message);
+        Assert.Equal(Reference, RemittanceReference.Resolve(message[..60], out var ambiguous));
+        Assert.False(ambiguous);
     }
 }

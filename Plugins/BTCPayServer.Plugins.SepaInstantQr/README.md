@@ -285,6 +285,14 @@ settings as its writer read them: the write that lost is refused with 409
 what the other one set up. That includes two first saves of a store that race
 for creating its settings.
 
+Payment reference and the bank: Wise and Revolut report the remittance text of
+an incoming transfer, not its end-to-end id. The EU code (EPC) sends the
+reference as that text. The Slovak codes (PayMe, PAY by square) send it as the
+end-to-end id, so for a store confirmed by Wise or Revolut the reference also
+leads their message, in front of the store's own message. The reference is
+found inside the text whatever surrounds it and in either letter case; a text
+naming two references goes to manual review.
+
 Wise access: the backend needs profiles, balances and balance statements of
 the token's profile. Account details are optional - Wise can refuse them (`403`,
 seen with a live personal token), and the receiving IBAN is then verified

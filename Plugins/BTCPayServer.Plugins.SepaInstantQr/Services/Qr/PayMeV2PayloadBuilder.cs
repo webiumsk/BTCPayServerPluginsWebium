@@ -11,6 +11,7 @@ namespace BTCPayServer.Plugins.SepaInstantQr.Services.Qr;
 public class PayMeV2PayloadBuilder : IQrPayloadBuilder
 {
     public string Profile => "SK";
+    public bool CarriesReferenceOnlyAsEndToEndId => true;
 
     public string Build(SepaQrRequest request)
     {

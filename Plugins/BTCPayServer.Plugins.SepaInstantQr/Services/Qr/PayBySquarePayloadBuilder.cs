@@ -25,6 +25,7 @@ public class PayBySquarePayloadBuilder : IQrPayloadBuilder
     private const string Base32HexAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
 
     public string Profile => ProfileKey;
+    public bool CarriesReferenceOnlyAsEndToEndId => true;
 
     public string Build(SepaQrRequest request)
     {

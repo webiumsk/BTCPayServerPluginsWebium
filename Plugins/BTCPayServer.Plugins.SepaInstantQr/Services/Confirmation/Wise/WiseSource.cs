@@ -64,6 +64,7 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
 
     public string Id => BackendId;
     public bool RequiresPolling => true;
+    public bool MatchesByRemittanceText => true;
     public TimeSpan PollInterval => TimeSpan.FromSeconds(60);
     public bool AllowsInactiveTestProbe => true;
 
@@ -504,6 +505,7 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             Currency: credit.Currency,
             RawJson: null,
             DedupKey: credit.BankEventId,
+            IntegrityFailure: credit.AmbiguousReference ? "ambiguous payment references" : null,
             CreditorIban: verifiedCreditorIban,
             BankOriginVerified: true);
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0.2 - unreleased
+
+- Slovak QR codes with Wise or Revolut:
+  - Seen live with Wise: a payment made from a PayMe / PAY by square code was
+    never confirmed. Both formats carry the payment reference as the SEPA
+    end-to-end id only, and Wise reports just the remittance text of an
+    incoming transfer, so the credit arrived with nothing to match it by.
+  - For a store confirmed by Wise or Revolut the reference now also leads the
+    message of a PayMe / PAY by square code, followed by the store's own
+    message. The end-to-end id is unchanged, and so are the codes of every
+    other backend and of the EU and CZ profiles. Revolut is included because
+    it is matched by remittance text as well; that it hides the end-to-end id
+    the same way was not tested live.
+  - Wise credits are matched by the reference found inside the remittance
+    text (as Revolut credits already were), not by the text as a whole, and
+    in either letter case - a bank may pass the text on in capitals. A text
+    naming more than one reference goes to manual review.
+  - A payment made from a code issued before this version is not matched
+    afterwards either; confirm it by hand.
+
 ## 0.9.0.1 - unreleased
 
 - Wise with a token that may not read account details:
