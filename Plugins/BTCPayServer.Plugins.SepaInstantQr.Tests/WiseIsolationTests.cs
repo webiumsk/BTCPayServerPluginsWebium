@@ -20,6 +20,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -530,6 +531,112 @@ public class WiseIsolationTests : IAsyncLifetime
 
         var probeResult = await webhookController.Receive(RevolutSource.BackendId, "revolut-token-1234567890", CancellationToken.None);
         Assert.IsType<NotFoundResult>(probeResult);
+    }
+
+    [Fact]
+    public async Task A_refused_webhook_registration_says_what_Wise_answered_and_logs_it()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "wise-webhook-refused";
+        const string apiToken = "wise-token-refused-webhook-12345";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Refused",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = apiToken,
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        string? webhookUrl = null;
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Refused"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+            {
+                var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using var sent = System.Text.Json.JsonDocument.Parse(body);
+                webhookUrl = sent.RootElement.GetProperty("delivery").GetProperty("url").GetString();
+                // The text beside the code repeats what was sent, as error bodies do.
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent(
+                        "{\"error\":\"invalid_token\",\"error_description\":\"Invalid access token: " + apiToken + " for " + webhookUrl + "\"}",
+                        Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/subscriptions"))
+                return JsonOk("[]");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var log = new RecordingLogger<SepaApiController>();
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases(), log);
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var refused = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+
+        Assert.Equal(502, refused.StatusCode);
+        var detail = Assert.IsType<ProblemDetails>(refused.Value).Detail;
+        Assert.Equal(
+            "Wise webhook registration failed: Wise API returned 401 for webhook subscriptions (invalid_token).", detail);
+
+        var (level, line) = Assert.Single(log.Lines);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Contains("Wise webhook registration failed for store " + storeId, line);
+        Assert.Contains("Wise API returned 401 for webhook subscriptions (invalid_token).", line);
+        // Neither the API token nor the address with the webhook token gets out.
+        Assert.NotNull(webhookUrl);
+        Assert.DoesNotContain(apiToken, line);
+        Assert.DoesNotContain(webhookUrl!, line);
+        Assert.DoesNotContain("/webhooks/wise/", line);
+    }
+
+    [Theory]
+    [InlineData("""{"error":"invalid_token","error_description":"Invalid access token: secret"}""", "invalid_token")]
+    [InlineData("""{"errors":[{"code":"NOT_VALID","message":"url https://x/webhooks/wise/secret did not answer","path":"delivery.url"}]}""", "NOT_VALID")]
+    [InlineData("""{"code":"error.forbidden","message":"no"}""", "error.forbidden")]
+    // Text is not a code: it can repeat what was sent.
+    [InlineData("""{"timestamp":"2026-12-22T10:00:00Z","status":404,"error":"Not Found","path":"/v3/profiles/1/subscriptions"}""", null)]
+    [InlineData("""{"error":"https://x/webhooks/wise/secret"}""", null)]
+    [InlineData("""{"error":{"code":"nested"}}""", null)]
+    [InlineData("""["invalid_token"]""", null)]
+    [InlineData("<html>Bad gateway</html>", null)]
+    [InlineData("", null)]
+    public void Only_a_code_is_taken_from_a_Wise_error_body(string body, string? expected)
+        => Assert.Equal(expected, WiseApiClient.ExtractErrorCode(body));
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Line)> Lines { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Lines.Add((logLevel, formatter(state, exception)));
     }
 
     [Fact]

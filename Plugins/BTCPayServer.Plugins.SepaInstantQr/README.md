@@ -300,6 +300,11 @@ from the balance statement alone. With several profiles on one token and no
 account details to tell them apart, the business profile is used unless a
 Profile ID is set. `POST /test` names the request Wise refused; whether Wise
 serves balance statements to a given token is only known from a passing test.
+A webhook registration Wise or Revolut refuses answers `502` with the reason
+(status, kind of request, the bank's error code) and writes the same line to
+the BTCPay log - look there when a panel in front of the API shows only a
+server error: `docker logs <btcpay container> 2>&1 | grep "SEPA Instant QR:"`.
+Polling carries on without a webhook.
 
 ## Development
 

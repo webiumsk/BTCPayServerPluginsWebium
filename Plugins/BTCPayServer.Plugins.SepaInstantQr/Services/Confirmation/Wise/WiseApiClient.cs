@@ -38,13 +38,21 @@ public sealed class WiseScaRequiredException : Exception
 /// </summary>
 public sealed class WiseApiException : HttpRequestException
 {
-    public WiseApiException(HttpStatusCode statusCode, string operation)
-        : base($"Wise API returned {(int)statusCode} for {operation}.", null, statusCode)
+    public WiseApiException(HttpStatusCode statusCode, string operation, string? errorCode = null)
+        : base(
+            errorCode is null
+                ? $"Wise API returned {(int)statusCode} for {operation}."
+                : $"Wise API returned {(int)statusCode} for {operation} ({errorCode}).",
+            null, statusCode)
     {
         Operation = operation;
+        ErrorCode = errorCode;
     }
 
     public string Operation { get; }
+
+    /// <summary>The short code Wise gave with the refusal, when it gave one.</summary>
+    public string? ErrorCode { get; }
 }
 
 /// <summary>
@@ -299,7 +307,9 @@ public partial class WiseApiClient
         if (response.StatusCode == HttpStatusCode.NotFound)
             return;
         if (!response.IsSuccessStatusCode)
-            throw new WiseApiException(response.StatusCode, SubscriptionsOperation);
+            throw new WiseApiException(
+                response.StatusCode, SubscriptionsOperation,
+                ExtractErrorCode(await response.Content.ReadAsStringAsync(cancellationToken)));
     }
 
     private async Task<JsonDocument> SendJsonAsync(
@@ -342,9 +352,52 @@ public partial class WiseApiClient
     {
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
-            throw new WiseApiException(response.StatusCode, operation);
+            throw new WiseApiException(response.StatusCode, operation, ExtractErrorCode(raw));
 
         return JsonDocument.Parse(raw);
+    }
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")]
+    private static partial Regex ErrorCodePattern();
+
+    /// <summary>
+    /// The short code of a Wise error body (<c>errors[].code</c>, <c>code</c>
+    /// or <c>error</c>), for the message and the log. Only a value shaped like
+    /// a code is taken: the free text next to it can repeat the request, the
+    /// webhook address with its token included, or the API token itself.
+    /// </summary>
+    internal static string? ExtractErrorCode(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            string? code = null;
+            if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var error in errors.EnumerateArray())
+                {
+                    if (error.ValueKind != JsonValueKind.Object)
+                        continue;
+                    code = GetString(error, "code");
+                    if (code is not null)
+                        break;
+                }
+            }
+
+            code ??= GetString(root, "code") ?? GetString(root, "error");
+            return code is not null && ErrorCodePattern().IsMatch(code) ? code : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private async Task<HttpResponseMessage> SendRawAsync(

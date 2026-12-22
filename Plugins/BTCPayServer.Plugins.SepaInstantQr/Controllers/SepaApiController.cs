@@ -25,6 +25,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.SepaInstantQr.Controllers;
 
@@ -50,6 +51,7 @@ public class SepaApiController : ControllerBase
     private readonly NopPublicClient _nopPublicClient;
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
+    private readonly ILogger<SepaApiController>? _logger;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
     private readonly SepaWebhookDestinations _webhookDestinations;
     private readonly Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
@@ -67,8 +69,10 @@ public class SepaApiController : ControllerBase
         WiseAccountDirectory wiseAccountDirectory,
         IEnumerable<IPaymentConfirmationSource> confirmationSources,
         ISettingsAccessor<ServerSettings> serverSettings,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        ILogger<SepaApiController>? logger = null)
     {
+        _logger = logger;
         _webhookDestinations = new SepaWebhookDestinations(serverSettings, configuration);
         _storeRepository = storeRepository;
         _configService = configService;
@@ -82,6 +86,16 @@ public class SepaApiController : ControllerBase
         _wiseAccountDirectory = wiseAccountDirectory;
         _confirmationSources = confirmationSources.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
     }
+
+    // A caller that hides the detail of a 502 (a panel in front of this API
+    // shows "server error" for all of them) leaves the operator with nothing
+    // to go by, so what the bank answered is written to the server log too.
+    // The message carries a status, the kind of request and the bank's error
+    // code - no address, token or response text.
+    private void LogBankRefusal(string what, string storeId, Exception ex)
+        => _logger?.LogWarning(
+            "SEPA Instant QR: {What} failed for store {StoreId}: {Reason} ({ExceptionType})",
+            what, storeId, ex.Message, ex.GetType().Name);
 
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings(string storeId, CancellationToken cancellationToken)
@@ -441,6 +455,7 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
+            LogBankRefusal("Revolut webhook registration", storeId, ex);
             await TryWithdrawUnrecordedRevolutWebhookAsync(ex, credentials, webhookUrl);
             return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
         }
@@ -824,6 +839,7 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
+            LogBankRefusal("Wise profile lookup for a webhook registration", storeId, ex);
             return Problem(statusCode: 502, detail: $"Could not resolve Wise profile: {ex.Message}");
         }
 
@@ -874,6 +890,9 @@ public class SepaApiController : ControllerBase
             // The lookup first: it never throws, while putting the previous
             // registration back is refused when another writer has changed
             // the settings in the meantime.
+            // Logged first: putting the previous registration back can fail
+            // in its own right, and the bank's answer must not be lost with it.
+            LogBankRefusal("Wise webhook registration", storeId, ex);
             await TryWithdrawUnrecordedWiseWebhookAsync(ex, credentials, profileContext.ProfileId, webhookUrl);
             await RestorePreviousRegistrationAsync();
             return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");

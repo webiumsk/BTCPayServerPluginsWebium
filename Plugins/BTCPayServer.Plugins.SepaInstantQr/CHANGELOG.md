@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0.3 - unreleased
+
+- A refused webhook registration says why:
+  - A failed Wise or Revolut webhook registration (and a failed Wise profile
+    lookup ahead of it) answered `502` with the reason in `detail` and wrote
+    nothing to the server log. A panel in front of the API that shows one
+    "server error" for every `5xx` left the operator with nothing to go by.
+    The reason is now a warning in the BTCPay log as well:
+    `SEPA Instant QR: Wise webhook registration failed for store ...`.
+  - A refused Wise request names the short error code Wise gave with it, e.g.
+    `Wise API returned 401 for webhook subscriptions (invalid_token).`. Only a
+    value shaped like a code is taken from the error body - its text can
+    repeat the API token or the webhook address and is left out.
+
 ## 0.9.0.2 - unreleased
 
 - Slovak QR codes with Wise or Revolut:
