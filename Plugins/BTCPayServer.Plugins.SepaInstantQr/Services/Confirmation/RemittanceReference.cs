@@ -15,7 +15,9 @@ namespace BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 public static partial class RemittanceReference
 {
     // Either case: banks pass remittance text on in capitals as often as not.
-    [GeneratedRegex(@"QR-[0-9a-f]{32}", RegexOptions.IgnoreCase)]
+    // Exactly 32 digits: a longer run is another identifier, not a reference
+    // with something appended, so its first 32 digits are not taken for one.
+    [GeneratedRegex(@"QR-[0-9a-f]{32}(?![0-9a-f])", RegexOptions.IgnoreCase)]
     private static partial Regex EndToEndPattern();
 
     // Lookahead: the closing slash also opens the next /VS, so "/VS1/VS2/"

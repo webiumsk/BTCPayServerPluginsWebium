@@ -16,7 +16,11 @@
   - Wise credits are matched by the reference found inside the remittance
     text (as Revolut credits already were), not by the text as a whole, and
     in either letter case - a bank may pass the text on in capitals. A text
-    naming more than one reference goes to manual review.
+    naming more than one reference goes to manual review. `QR-` followed by
+    more than 32 hex digits is not a reference and is not cut down to one.
+  - A Wise credit without a reference number is still identified by its whole
+    remittance text, so two such credits of one reference with different
+    texts stay two bank events.
   - A payment made from a code issued before this version is not matched
     afterwards either; confirm it by hand.
 

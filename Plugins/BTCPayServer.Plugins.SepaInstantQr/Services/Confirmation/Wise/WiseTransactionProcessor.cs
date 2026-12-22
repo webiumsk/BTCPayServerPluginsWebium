@@ -91,7 +91,10 @@ public class WiseTransactionProcessor
         var date = GetString(tx, "date") ?? "";
         var eventId = !string.IsNullOrWhiteSpace(referenceNumber)
             ? $"wise:{balanceId}:{referenceNumber}"
-            : $"wise:{balanceId}:{ComputeFallbackEventHash(date, amount, currency!, reference)}";
+            // The whole text, not the reference picked out of it: two credits
+            // of one reference that differ only in the rest of the text are
+            // two events, not one delivered twice.
+            : $"wise:{balanceId}:{ComputeFallbackEventHash(date, amount, currency!, remittance ?? reference)}";
 
         return new WiseCredit(eventId, reference, amount, currency!, statementIbans, ambiguousReference);
     }

@@ -1,6 +1,7 @@
 #nullable enable
 using System.Linq;
 using System.Text.Json;
+using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Wise;
 using Xunit;
 
@@ -206,5 +207,44 @@ public class WiseTransactionProcessorTests
 
         Assert.Equal(expected, credit.Reference);
         Assert.Equal(ambiguous, credit.AmbiguousReference);
+    }
+
+    [Fact]
+    public void A_longer_identifier_is_not_cut_down_to_a_reference()
+    {
+        const string longer = "QR-ab29e346f1d841c8a95a63d857490818f";
+
+        Assert.Null(RemittanceReference.Resolve(longer, out var ambiguous));
+        Assert.False(ambiguous);
+        Assert.Null(RemittanceReference.Resolve("QR-AB29E346F1D841C8A95A63D857490818F1 thanks", out _));
+        // Followed by anything that is not a hex digit it is a reference.
+        Assert.Equal("QR-ab29e346f1d841c8a95a63d857490818",
+            RemittanceReference.Resolve("QR-ab29e346f1d841c8a95a63d857490818/thanks", out _));
+
+        // Wise then has the text as a whole, which names no request.
+        var json = "{\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"amount\":{\"value\":1,\"currency\":\"EUR\"},"
+            + "\"referenceNumber\":\"IN-1\",\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + longer + "\"}}]}";
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(longer, Assert.Single(_processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR")).Reference);
+    }
+
+    [Fact]
+    public void Credits_without_a_reference_number_are_told_apart_by_their_whole_text()
+    {
+        static string Credit(string paymentReference)
+            => "{\"type\":\"CREDIT\",\"date\":\"2026-12-21T10:00:00Z\",\"amount\":{\"value\":5,\"currency\":\"EUR\"},"
+               + "\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + paymentReference + "\"}}";
+        const string reference = "QR-ab29e346f1d841c8a95a63d857490818";
+        var json = "{\"query\":{\"currency\":\"EUR\"},\"transactions\":["
+            + Credit(reference + " first") + "," + Credit(reference + " second") + "," + Credit(reference + " first") + "]}";
+        using var doc = JsonDocument.Parse(json);
+
+        var credits = _processor.ParseStatement(doc, balanceId: 111, fallbackCurrency: "EUR").ToList();
+
+        Assert.Equal(3, credits.Count);
+        Assert.All(credits, credit => Assert.Equal(reference, credit.Reference));
+        Assert.NotEqual(credits[0].BankEventId, credits[1].BankEventId);
+        // The same line read twice is the same event.
+        Assert.Equal(credits[0].BankEventId, credits[2].BankEventId);
     }
 }
