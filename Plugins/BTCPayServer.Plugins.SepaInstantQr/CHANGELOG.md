@@ -12,6 +12,10 @@
     the text of a `5xx` can say what happened from these.
   - When Wise refuses the token for the registration, `detail` adds that a
     full access token is needed and that polling carries on.
+- The Wise section of the settings page explains the two kinds of API token:
+  a read-only one confirms payments by polling, a full access one is needed
+  only for the webhook - with a warning about what such a token can do in the
+  account.
 
 ## 0.9.0.3 - unreleased
 

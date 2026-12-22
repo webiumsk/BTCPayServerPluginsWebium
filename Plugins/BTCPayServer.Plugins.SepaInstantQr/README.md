@@ -315,7 +315,16 @@ read-only API token, registering the webhook does not. Seen live: with the
 first token Wise answered `403` (`unauthorized`) to the webhook registration
 while the backend test passed; with a full access token of the same account
 the registration went through. A store that keeps a read-only token is
-confirmed by polling alone.
+confirmed by polling alone. A webhook delivery does not replace the reading:
+it only makes the server read the statement right away instead of at the next
+minute.
+
+A full access token can do more than read - the Wise API lets it create
+recipients and transfers in the account (whether money can actually leave
+depends on Wise's rules for the account). It is stored encrypted and never
+displayed again, but it is a key to the account; where confirmation within a
+minute is enough, a read-only token is the safer choice. The settings page
+says so above the token field.
 
 ## Development
 
