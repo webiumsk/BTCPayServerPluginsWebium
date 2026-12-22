@@ -131,6 +131,10 @@ public class SepaRevolutCredentialsRequest
 
 public class SepaRevolutWebhookRegisterRequest
 {
+    /// <summary>
+    /// Optional cross-check. The webhook is always registered for the server's
+    /// own Base URL; a value that names another address is refused.
+    /// </summary>
     [MaxLength(256)]
     public string? PublicBaseUrl { get; set; }
 }
@@ -162,6 +166,10 @@ public class SepaWiseCredentialsRequest
 
 public class SepaWiseWebhookRegisterRequest
 {
+    /// <summary>
+    /// Optional cross-check. The webhook is always registered for the server's
+    /// own Base URL; a value that names another address is refused.
+    /// </summary>
     [MaxLength(256)]
     public string? PublicBaseUrl { get; set; }
 }

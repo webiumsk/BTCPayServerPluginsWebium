@@ -47,6 +47,7 @@ public class UISepaController : Controller
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
+    private readonly BTCPayServer.Services.ISettingsAccessor<BTCPayServer.Services.ServerSettings> _serverSettings;
     private readonly System.Collections.Generic.Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
 
     public UISepaController(
@@ -60,8 +61,10 @@ public class UISepaController : Controller
         RevolutApiClient revolutApiClient,
         WiseApiClient wiseApiClient,
         WiseAccountDirectory wiseAccountDirectory,
-        System.Collections.Generic.IEnumerable<IPaymentConfirmationSource> confirmationSources)
+        System.Collections.Generic.IEnumerable<IPaymentConfirmationSource> confirmationSources,
+        BTCPayServer.Services.ISettingsAccessor<BTCPayServer.Services.ServerSettings> serverSettings)
     {
+        _serverSettings = serverSettings;
         _storeRepository = storeRepository;
         _configService = configService;
         _certificateService = certificateService;
@@ -330,6 +333,7 @@ public class UISepaController : Controller
         var webhookSecret = credentials.RevolutWebhookSigningSecret;
         var webhookToken = credentials.RevolutWebhookToken;
         var webhookId = credentials.RevolutWebhookId;
+        var webhookUrl = credentials.RevolutWebhookUrl;
         SepaWebhookRouteChange? route = null;
         Func<Task>? remoteCleanup = null;
 
@@ -349,6 +353,10 @@ public class UISepaController : Controller
             // after the save; its deliveries no longer verify against the new secret.
             if (string.IsNullOrWhiteSpace(webhookToken))
                 webhookToken = SepaConfigService.GenerateWebhookToken();
+            // The URL on display for this token is the one the merchant registers.
+            webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(
+                credentials with { RevolutWebhookToken = webhookToken },
+                SepaApiController.ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request));
 
             route = new SepaWebhookRouteChange(RevolutSource.BackendId, webhookToken, null);
             if (replacingAuto && previousCredentials.HasRevolutApiKey)
@@ -411,6 +419,7 @@ public class UISepaController : Controller
             || webhookSecret != credentials.RevolutWebhookSigningSecret
             || webhookToken != credentials.RevolutWebhookToken
             || webhookId != credentials.RevolutWebhookId
+            || webhookUrl != credentials.RevolutWebhookUrl
             || env != credentials.RevolutEnvironment)
         {
             _configService.ApplyCredentials(settings, credentials with
@@ -420,6 +429,7 @@ public class UISepaController : Controller
                 RevolutWebhookSigningSecret = webhookSecret,
                 RevolutWebhookId = webhookId,
                 RevolutWebhookToken = webhookToken,
+                RevolutWebhookUrl = webhookUrl,
             });
         }
 
@@ -668,14 +678,10 @@ public class UISepaController : Controller
                 revolutPublicKeyPem = null;
             }
         }
-        var validatedBase = Request is not null
-                            && string.Equals(Request.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-                            && Request.Host.HasValue
-            ? SepaApiController.ValidatePublicHttpsBaseUrl($"https://{Request.Host.Value}{Request.PathBase.Value}")
-            : null;
-        var webhookUrl = !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken) && validatedBase is not null
-            ? $"{validatedBase}/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{credentials.RevolutWebhookToken}"
-            : null;
+        // The same URL the Greenfield API reports: the one recorded for a
+        // webhook that is set up, else the server's own Base URL.
+        var displayedBase = SepaApiController.ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request);
+        var webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(credentials, displayedBase);
         string? wiseScaPublicKeyPem = null;
         if (credentials.HasWiseScaKey)
         {
@@ -688,9 +694,7 @@ public class UISepaController : Controller
                 wiseScaPublicKeyPem = null;
             }
         }
-        var wiseWebhookUrl = !string.IsNullOrWhiteSpace(credentials.WiseWebhookToken) && validatedBase is not null
-            ? $"{validatedBase}/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{credentials.WiseWebhookToken}"
-            : null;
+        var wiseWebhookUrl = SepaApiController.WiseWebhookReadbackUrl(credentials, displayedBase);
 
         var model = new SepaSettingsPageViewModel
         {

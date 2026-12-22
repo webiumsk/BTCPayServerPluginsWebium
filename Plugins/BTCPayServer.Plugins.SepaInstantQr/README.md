@@ -229,14 +229,14 @@ never leave the server.
 | POST | `/revolut/credentials` | Store Revolut Business API key, environment (`SANDBOX`\|`PROD`) and optional Ed25519 private key |
 | DELETE | `/revolut/credentials` | Remove Revolut credentials and webhook (a revolut backend falls back to `manual`) |
 | POST | `/revolut/signing-key/generate` | Generate an Ed25519 signing key pair; returns only `revolutPublicKeyPem` |
-| POST | `/revolut/webhook/register` | Auto-register Revolut Webhook v2 (`TransactionCreated`, `TransactionStateChanged`) on public HTTPS |
+| POST | `/revolut/webhook/register` | Auto-register Revolut Webhook v2 (`TransactionCreated`, `TransactionStateChanged`) for the server's Base URL (see below) |
 | POST | `/revolut/webhook/secret` | Store a manually configured Revolut webhook signing secret |
 | DELETE | `/revolut/webhook` | Remove the Revolut webhook (60 s catch-up polling remains available) |
 | POST | `/wise/credentials` | Store Wise API token, environment (`SANDBOX`\|`PROD`), optional `profileId` and optional RSA-2048 SCA private key |
 | DELETE | `/wise/credentials` | Remove Wise credentials, SCA key and webhook (a wise backend falls back to `manual`) |
 | POST | `/wise/sca-key/generate` | Generate an RSA-2048 SCA signing key pair for EEA/UK PSD2; returns only `wiseScaPublicKeyPem` |
 | DELETE | `/wise/sca-key` | Remove the stored Wise SCA key |
-| POST | `/wise/webhook/register` | Auto-register Wise `balances#credit` webhook (RSA-SHA256 verified) on public HTTPS |
+| POST | `/wise/webhook/register` | Auto-register Wise `balances#credit` webhook (RSA-SHA256 verified) for the server's Base URL (see below) |
 | DELETE | `/wise/webhook` | Remove the Wise webhook (60 s catch-up polling remains available) |
 | POST | `/test` | Live test of the configured confirmation backend |
 | GET | `/payment-requests?state=pending\|review` | Awaiting/needs-review payments (newest 100) |
@@ -247,6 +247,16 @@ never leave the server.
 Notes for integrators: PUT `/settings` rejects a `nop-*` backend until a
 certificate is uploaded; upload the certificate first, then switch the
 backend. Validation errors come back as RFC 7807 problem responses.
+
+Webhook destination: `/revolut/webhook/register` and `/wise/webhook/register`
+subscribe the server's own address and nothing else - the Base URL set in
+Server Settings > Branding, which has to be a public HTTPS address. Without it
+registration is refused with 400; the address a request arrived at does not
+count, because the caller chooses it. The optional `publicBaseUrl` field is
+only a cross-check: a value naming another address is refused with 400.
+`revolutWebhookUrl` / `wiseWebhookUrl` in the settings report the URL that was
+given to the provider at registration, also when the Base URL or the address of
+the current request has changed since.
 
 ## Development
 

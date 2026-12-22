@@ -229,6 +229,38 @@ public partial class WiseApiClient
         return new WiseWebhookSubscription(id!);
     }
 
+    /// <summary>IDs of the profile's subscriptions that deliver to exactly this URL.</summary>
+    public async Task<IReadOnlyList<string>> FindWebhookSubscriptionIdsByUrlAsync(
+        SepaBackendCredentials credentials,
+        long profileId,
+        string webhookUrl,
+        CancellationToken cancellationToken)
+    {
+        var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
+        using var doc = await SendJsonAsync(
+            credentials, HttpMethod.Get, $"/v3/profiles/{safeProfileId}/subscriptions",
+            null, allowScaRetry: false, cancellationToken);
+
+        var ids = new List<string>();
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            return ids;
+
+        foreach (var subscription in doc.RootElement.EnumerateArray())
+        {
+            if (subscription.ValueKind != JsonValueKind.Object
+                || !subscription.TryGetProperty("delivery", out var delivery)
+                || delivery.ValueKind != JsonValueKind.Object)
+                continue;
+
+            var id = GetString(subscription, "id");
+            if (!string.IsNullOrWhiteSpace(id)
+                && string.Equals(GetString(delivery, "url"), webhookUrl, StringComparison.Ordinal))
+                ids.Add(id!);
+        }
+
+        return ids;
+    }
+
     public async Task DeleteWebhookSubscriptionAsync(
         SepaBackendCredentials credentials,
         long profileId,

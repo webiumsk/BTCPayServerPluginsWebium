@@ -613,11 +613,21 @@ public class WiseIsolationTests : IAsyncLifetime
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
             NullLogger<WiseSource>.Instance);
 
+        var serverSettings = new FixedServerSettings("https://satflux.org");
         var controller = new SepaApiController(
             null!, configService, new SepaCertificateService(configService), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
-            null!, null!, null!, apiClient, directory, [new ManualConfirmSource(), wiseSource]);
+            null!, null!, null!, apiClient, directory, [new ManualConfirmSource(), wiseSource], serverSettings);
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        // 0. A caller cannot point the subscription at a host of its choosing:
+        //    only the server's own Base URL is registered, and Wise is not asked
+        var foreignRes = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(
+            storeId, new SepaWiseWebhookRegisterRequest { PublicBaseUrl = "https://collector.example.org" }, CancellationToken.None));
+        Assert.Equal(400, foreignRes.StatusCode);
+        Assert.Null(observedTokenDuringSubscribe);
+        await using (var untouched = _database.Factory.CreateContext())
+            Assert.Empty(await untouched.SepaStoreWebhooks.ToListAsync());
 
         // 1. Failing registration rolls back the pre-inserted SepaStoreWebhooks row
         var failRes = await controller.RegisterWiseWebhook(
@@ -638,6 +648,15 @@ public class WiseIsolationTests : IAsyncLifetime
         var data1 = Assert.IsType<SepaSettingsData>(ok1.Value);
         Assert.True(data1.WiseWebhookRegistered);
         var token1 = observedTokenDuringSubscribe!;
+        Assert.Equal($"https://satflux.org/plugins/sepa-instant-qr/webhooks/wise/{token1}", data1.WiseWebhookUrl);
+
+        //    Settings keep reporting the URL Wise was given, also after the
+        //    server's Base URL has changed
+        serverSettings.Settings.BaseUrl = "https://moved.example.org";
+        var readback = Assert.IsType<SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await controller.GetSettings(storeId, CancellationToken.None)).Value);
+        Assert.Equal(data1.WiseWebhookUrl, readback.WiseWebhookUrl);
+        serverSettings.Settings.BaseUrl = "https://satflux.org";
         Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token1));
 
         // 3. Re-registering creates sub-2, rotates token, and deletes sub-1 remotely
@@ -711,6 +730,90 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.False(Assert.IsType<SepaSettingsData>(cleared.Value).WiseApiTokenSet);
         Assert.Equal("sub-4", deletedSubscriptionIds[^1]);
         Assert.Null(routeOwnersAtRemoteDelete[^1]);
+    }
+
+    [Fact]
+    public async Task RegisterWiseWebhook_WhoseAnswerWasLost_IsLookedUpByItsUrl_AndWithdrawn()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "wise-webhook-lost-answer";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Lost Answer",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-lost-answer-12345",
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var refuse = false;
+        string? postedUrl = null;
+        var listCalls = 0;
+        var deletedSubscriptionPaths = new List<string>();
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Lost Answer"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+            {
+                using var body = System.Text.Json.JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                postedUrl = body.RootElement.GetProperty("delivery").GetProperty("url").GetString();
+                // Wise created the subscription, but the answer never arrived intact.
+                return new HttpResponseMessage(refuse ? HttpStatusCode.UnprocessableEntity : HttpStatusCode.BadGateway);
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/subscriptions"))
+            {
+                listCalls++;
+                return JsonOk(
+                    "[{\"id\":\"sub-other-store\",\"delivery\":{\"version\":\"2.0.0\",\"url\":\"https://satflux.org/plugins/sepa-instant-qr/webhooks/wise/another-store-token\"}},"
+                    + "{\"id\":\"sub-lost\",\"delivery\":{\"version\":\"2.0.0\",\"url\":\"" + postedUrl + "\"}}]");
+            }
+            if (req.Method == HttpMethod.Delete && path.Contains("/subscriptions/"))
+            {
+                deletedSubscriptionPaths.Add(path);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"));
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var lost = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal(502, lost.StatusCode);
+        Assert.StartsWith("https://satflux.org/plugins/sepa-instant-qr/webhooks/wise/", postedUrl);
+        var deletedPath = Assert.Single(deletedSubscriptionPaths);
+        Assert.Contains("/profiles/777/", deletedPath);
+        Assert.EndsWith("/sub-lost", deletedPath);
+        Assert.Null(configService.GetCredentials((await configService.GetSettingsAsync(storeId))!).WiseWebhookId);
+        await using (var ctx = _database.Factory.CreateContext())
+            Assert.Empty(await ctx.SepaStoreWebhooks.ToListAsync());
+
+        // A clear refusal created nothing, so there is nothing to look for
+        refuse = true;
+        listCalls = 0;
+        var refused = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+        Assert.Equal(502, refused.StatusCode);
+        Assert.Equal(0, listCalls);
+        Assert.Single(deletedSubscriptionPaths);
     }
 
     [Fact]

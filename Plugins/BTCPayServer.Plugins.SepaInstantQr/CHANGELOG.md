@@ -69,6 +69,22 @@
   - "Test confirmation backend" for Wise resolves the receiving IBAN the same
     way a live credit does (the statement's IBAN wins over account details).
   - A webhook base URL may be a public IPv6 literal.
+- Webhook destination:
+  - A webhook is registered only for the server's own address: the Base URL
+    set in Server Settings > Branding. An API key with store-settings
+    permission can no longer subscribe a host of its choosing to a store's bank
+    events - neither through `publicBaseUrl`, which remains as a cross-check
+    (a different address is refused with 400), nor through the host of its
+    request. **The Base URL has to be set and has to be the public HTTPS
+    address, otherwise automatic webhook registration is refused.**
+  - The settings (API and page) report the URL that was given to the provider
+    when the webhook was registered (for a pasted Revolut signing secret: the
+    URL on display at that moment), not one rebuilt from the current request.
+    "Test confirmation backend" now says that it does not test delivery.
+  - A registration whose answer did not arrive (timeout, dropped connection,
+    unreadable answer) is looked up at the provider by its one-time URL and
+    withdrawn, and a registration in progress is no longer abandoned when the
+    caller disconnects.
 - Polling runs one loop per backend. A slow or unreachable provider delays
   only the stores of that backend; Fio and NOP stores keep their cadence
   during a Wise or Revolut outage.
@@ -81,8 +97,10 @@
     again once 0.9.0.0 is installed.
   - Removing a webhook always revokes it locally (deliveries are rejected). The
     removal at the provider is attempted once; if it fails, delete the
-    subscription in the provider's console. The same applies to a Wise
-    subscription left behind by a registration that was interrupted.
+    subscription in the provider's console. The same applies to a
+    subscription left behind by a registration whose answer was lost when the
+    provider could not be reached for the lookup either; such a subscription
+    delivers to a URL of this server that routes nowhere.
   - Generating a new Wise SCA key replaces the stored one immediately. Upload
     the new public key to Wise right away - until then statement reads that
     need SCA fail.

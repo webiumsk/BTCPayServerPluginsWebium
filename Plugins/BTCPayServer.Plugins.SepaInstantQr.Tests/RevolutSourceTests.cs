@@ -275,6 +275,80 @@ public class RevolutSourceTests
     }
 
     [Theory]
+    [InlineData("https://pay.example.org", "https://pay.example.org")]
+    [InlineData("https://pay.example.org/btcpay/", "https://pay.example.org/btcpay")]
+    [InlineData("http://localhost:14142", null)]
+    // No Base URL approves nothing: the address of the request is the caller's to choose.
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    public void Webhook_destination_is_the_server_base_url_and_nothing_else(string? serverBaseUrl, string? expected)
+    {
+        Assert.Equal(expected, SepaApiController.ResolveApprovedWebhookBaseUrl(serverBaseUrl));
+    }
+
+    [Theory]
+    // The administrator's Base URL is shown, whatever address the request used.
+    [InlineData("https://pay.example.org", "https", "other.example.org", "https://pay.example.org")]
+    [InlineData("https://pay.example.org/btcpay/", "http", "btcpay", "https://pay.example.org/btcpay")]
+    // A Base URL that is not public HTTPS shows nothing - the request origin does not step in.
+    [InlineData("http://localhost:14142", "https", "pay.example.org", null)]
+    // Without a Base URL the request's own HTTPS origin is shown, as BTCPay does for its links.
+    [InlineData(null, "https", "pay.example.org", "https://pay.example.org")]
+    [InlineData("", "https", "pay.example.org", "https://pay.example.org")]
+    [InlineData(null, "http", "pay.example.org", null)]
+    [InlineData(null, "https", "btcpay", null)]
+    public void Displayed_webhook_base_is_the_server_base_url_then_the_request_origin(
+        string? serverBaseUrl, string scheme, string host, string? expected)
+    {
+        var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        context.Request.Scheme = scheme;
+        context.Request.Host = new Microsoft.AspNetCore.Http.HostString(host);
+
+        Assert.Equal(expected, SepaApiController.ResolveDisplayedWebhookBaseUrl(serverBaseUrl, context.Request));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("  ", true)]
+    [InlineData("https://pay.example.org", true)]
+    [InlineData("https://PAY.example.org/", true)]
+    [InlineData("https://collector.example.org", false)]
+    [InlineData("https://pay.example.org:8443", false)]
+    [InlineData("https://pay.example.org/other", false)]
+    [InlineData("http://pay.example.org", false)]
+    public void A_requested_base_url_is_accepted_only_when_it_is_the_approved_one(string? requested, bool accepted)
+    {
+        Assert.Equal(accepted, SepaApiController.MatchesApprovedBaseUrl(requested, "https://pay.example.org"));
+    }
+
+    [Theory]
+    // A webhook that is set up: the URL recorded for it.
+    [InlineData("/hooks/tok", true, "https://old.example.org/hooks/tok", "https://new.example.org", "https://old.example.org/hooks/tok")]
+    // A recorded URL of an earlier token or of a retired webhook is not reported.
+    [InlineData("/hooks/tok", true, "https://old.example.org/hooks/earlier", "https://new.example.org", "https://new.example.org/hooks/tok")]
+    [InlineData("/hooks/tok", false, "https://old.example.org/hooks/tok", "https://new.example.org", "https://new.example.org/hooks/tok")]
+    [InlineData("/hooks/tok", true, null, "https://new.example.org", "https://new.example.org/hooks/tok")]
+    [InlineData("/hooks/tok", false, null, null, null)]
+    [InlineData(null, true, "https://old.example.org/hooks/tok", "https://new.example.org", null)]
+    public void Webhook_readback_reports_the_recorded_url_while_the_webhook_is_set_up(
+        string? path, bool webhookSetUp, string? recordedUrl, string? approvedBase, string? expected)
+    {
+        Assert.Equal(expected, SepaApiController.WebhookReadbackUrl(path, webhookSetUp, recordedUrl, approvedBase));
+    }
+
+    [Fact]
+    public void Only_a_4xx_answer_counts_as_a_refused_webhook_registration()
+    {
+        Assert.True(SepaApiController.ProviderRefused(
+            new System.Net.Http.HttpRequestException("400", null, System.Net.HttpStatusCode.BadRequest)));
+        Assert.False(SepaApiController.ProviderRefused(
+            new System.Net.Http.HttpRequestException("502", null, System.Net.HttpStatusCode.BadGateway)));
+        Assert.False(SepaApiController.ProviderRefused(new System.Net.Http.HttpRequestException("connection reset")));
+        Assert.False(SepaApiController.ProviderRefused(new TaskCanceledException("timeout")));
+        Assert.False(SepaApiController.ProviderRefused(new InvalidOperationException("answer without an id")));
+    }
+
+    [Theory]
     [InlineData("..")]
     [InlineData(".")]
     [InlineData("abc/def")]

@@ -50,6 +50,13 @@ public record SepaBackendCredentials
     /// <summary>Per-store random URL token (hashed in SepaStoreWebhooks for inbound lookup).</summary>
     public string? RevolutWebhookToken { get; init; }
 
+    /// <summary>
+    /// The URL sent to Revolut at registration, or the one on display when a
+    /// manual signing secret was pasted. Read back only while a webhook is set
+    /// up and the URL still carries the current token.
+    /// </summary>
+    public string? RevolutWebhookUrl { get; init; }
+
     // ── Wise Business / Platform API (Bearer token + optional RSA-2048 SCA + balances#credit webhook) ──
     /// <summary>"SANDBOX" | "PROD".</summary>
     public string WiseEnvironment { get; init; } = "PROD";
@@ -68,6 +75,12 @@ public record SepaBackendCredentials
 
     /// <summary>Per-store random URL token (hashed in SepaStoreWebhooks for inbound lookup).</summary>
     public string? WiseWebhookToken { get; init; }
+
+    /// <summary>
+    /// The URL sent to Wise when the subscription in <see cref="WiseWebhookId"/>
+    /// was registered. Read back only while that subscription and its token are current.
+    /// </summary>
+    public string? WiseWebhookUrl { get; init; }
 
     /// <summary>Optional custom webhook verification public key PEM (defaults to Wise official PROD/SANDBOX key).</summary>
     public string? WiseWebhookPublicKeyPem { get; init; }

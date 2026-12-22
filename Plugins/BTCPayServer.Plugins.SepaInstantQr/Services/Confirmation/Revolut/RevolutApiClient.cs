@@ -152,6 +152,28 @@ public partial class RevolutApiClient
         return new RevolutWebhookSubscription(id!, secret!);
     }
 
+    /// <summary>IDs of the webhooks Revolut holds for exactly this delivery URL.</summary>
+    public async Task<IReadOnlyList<string>> FindWebhookIdsByUrlAsync(
+        SepaBackendCredentials credentials, string webhookUrl, CancellationToken cancellationToken)
+    {
+        using var doc = await SendJsonAsync(
+            credentials, HttpMethod.Get, "/api/2.0/webhooks", null, null, cancellationToken);
+
+        var ids = new List<string>();
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            return ids;
+
+        foreach (var webhook in doc.RootElement.EnumerateArray())
+        {
+            var id = GetString(webhook, "id");
+            if (!string.IsNullOrWhiteSpace(id)
+                && string.Equals(GetString(webhook, "url"), webhookUrl, StringComparison.Ordinal))
+                ids.Add(id!);
+        }
+
+        return ids;
+    }
+
     public async Task DeleteWebhookAsync(
         SepaBackendCredentials credentials, string webhookId, CancellationToken cancellationToken)
     {

@@ -576,10 +576,11 @@ public class RevolutIsolationTests
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
             NullLogger<RevolutSource>.Instance);
 
+        var serverSettings = new FixedServerSettings("https://satflux.org");
         var api = new SepaApiController(
             null!, config, new SepaCertificateService(config), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
-            null!, null!, client, null!, null!, [new ManualConfirmSource(), source]);
+            null!, null!, client, null!, null!, [new ManualConfirmSource(), source], serverSettings);
         api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         // 1. Set credentials -> pre-provisions webhook path (not yet active in SepaStoreWebhooks)
@@ -598,13 +599,38 @@ public class RevolutIsolationTests
         Assert.Contains("BEGIN PUBLIC KEY", keyData.RevolutPublicKeyPem);
         Assert.DoesNotContain("PRIVATE KEY", keyData.RevolutPublicKeyPem);
 
-        // 3. Auto-register webhook -> stores hashed token in SepaStoreWebhooks
+        // 3. A caller cannot point the subscription at a host of its choosing:
+        //    only the server's own Base URL is registered, and Revolut is not asked
+        var foreignRes = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(
+            Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://collector.example.org" }, CancellationToken.None));
+        Assert.Equal(400, foreignRes.StatusCode);
+        Assert.Equal(0, nextAutoWebhook);
+
+        //    ... nor through the host of its own request when no Base URL is set
+        serverSettings.Settings.BaseUrl = null;
+        api.HttpContext.Request.Scheme = "https";
+        api.HttpContext.Request.Host = new HostString("collector.example.org");
+        var spoofedRes = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(Store, null, CancellationToken.None));
+        Assert.Equal(400, spoofedRes.StatusCode);
+        Assert.Equal(0, nextAutoWebhook);
+        api.HttpContext.Request.Scheme = "http";
+        api.HttpContext.Request.Host = default;
+        serverSettings.Settings.BaseUrl = "https://satflux.org";
+
+        //    Auto-register webhook -> stores hashed token in SepaStoreWebhooks
         var regRes = Assert.IsType<OkObjectResult>(await api.RegisterRevolutWebhook(
             Store, new Models.SepaRevolutWebhookRegisterRequest { PublicBaseUrl = "https://satflux.org" }, CancellationToken.None));
         var regData = Assert.IsType<Models.SepaSettingsData>(regRes.Value);
         Assert.True(regData.RevolutWebhookRegistered);
         Assert.StartsWith("https://satflux.org/plugins/sepa-instant-qr/webhooks/revolut/", regData.RevolutWebhookUrl);
         var autoPath = regData.RevolutWebhookPath;
+
+        //    Settings keep reporting the URL Revolut was given, also after the
+        //    server's Base URL has changed
+        serverSettings.Settings.BaseUrl = "https://moved.example.org";
+        var readback = Assert.IsType<Models.SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await api.GetSettings(Store, CancellationToken.None)).Value);
+        Assert.Equal(regData.RevolutWebhookUrl, readback.RevolutWebhookUrl);
 
         // 4. Replacing the auto-registered webhook with a manual secret keeps the
         //    URL the merchant was shown (and has registered at Revolut) and
@@ -614,6 +640,9 @@ public class RevolutIsolationTests
         var manualData = Assert.IsType<Models.SepaSettingsData>(manualRes.Value);
         Assert.True(manualData.RevolutWebhookRegistered);
         Assert.Equal(autoPath, manualData.RevolutWebhookPath);
+        //    ... the full URL included, not one rebuilt from the changed Base URL
+        Assert.Equal(regData.RevolutWebhookUrl, manualData.RevolutWebhookUrl);
+        serverSettings.Settings.BaseUrl = "https://satflux.org";
         Assert.Equal(Store, await config.FindWebhookOwnerAsync(RevolutSource.BackendId, autoPath!.Split('/')[^1]));
         Assert.Equal(["wh-auto-1"], deletedWebhookIds);
 
@@ -659,5 +688,109 @@ public class RevolutIsolationTests
         Assert.Null(storedWebhookIdsAtRemoteDelete[^1]);
         await using var ctx = _database.Factory.CreateContext();
         Assert.Empty(await ctx.SepaStoreWebhooks.ToListAsync());
+    }
+
+    [Fact]
+    public async Task A_manual_secret_records_the_url_of_a_token_it_creates()
+    {
+        await _database.ResetAsync();
+        var config = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        await config.SaveSettingsAsync(new SepaStoreSettings
+        {
+            StoreId = Store,
+            Enabled = true,
+            Iban = OriginalIban,
+            Beneficiary = "Revolut Merchant",
+            ConfirmationBackend = "manual",
+        });
+
+        var serverSettings = new FixedServerSettings("https://satflux.org");
+        var api = new SepaApiController(
+            null!, config, new SepaCertificateService(config), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, null!, null!, [new ManualConfirmSource()], serverSettings);
+        api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        // No token exists yet: the secret creates one, and the URL shown for it
+        // is the one the merchant goes on to register at Revolut
+        var saved = Assert.IsType<Models.SepaSettingsData>(Assert.IsType<OkObjectResult>(await api.SetRevolutWebhookSecret(
+            Store, new Models.SepaRevolutWebhookSecretRequest { SigningSecret = "whsec_manual_1234567890" }, CancellationToken.None)).Value);
+        Assert.Equal("https://satflux.org" + saved.RevolutWebhookPath, saved.RevolutWebhookUrl);
+
+        serverSettings.Settings.BaseUrl = "https://moved.example.org";
+        var readback = Assert.IsType<Models.SepaSettingsData>(
+            Assert.IsType<OkObjectResult>(await api.GetSettings(Store, CancellationToken.None)).Value);
+        Assert.Equal(saved.RevolutWebhookUrl, readback.RevolutWebhookUrl);
+    }
+
+    [Fact]
+    public async Task A_registration_whose_answer_was_lost_is_looked_up_by_its_url_and_withdrawn()
+    {
+        await _database.ResetAsync();
+        var config = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = Store,
+            Enabled = true,
+            Iban = OriginalIban,
+            Beneficiary = "Revolut Merchant",
+            ConfirmationBackend = "manual",
+        };
+        config.ApplyCredentials(settings, new SepaBackendCredentials { RevolutApiKey = "rev_synthetic_api_key_12345" });
+        await config.SaveSettingsAsync(settings);
+
+        var refuse = false;
+        string? postedUrl = null;
+        var listCalls = 0;
+        var deletedWebhookIds = new List<string>();
+        var bank = new RevolutBankStub(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Post && path == "/api/2.0/webhooks")
+            {
+                using var body = JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                postedUrl = body.RootElement.GetProperty("url").GetString();
+                // Revolut created the webhook, but the answer carries no signing secret.
+                return refuse ? new HttpResponseMessage(HttpStatusCode.BadRequest) : Json(new { id = "wh-lost" });
+            }
+            if (req.Method == HttpMethod.Get && path == "/api/2.0/webhooks")
+            {
+                listCalls++;
+                return Json(new object[]
+                {
+                    new { id = "wh-other-store", url = "https://satflux.org/plugins/sepa-instant-qr/webhooks/revolut/another-store-token" },
+                    new { id = "wh-lost", url = postedUrl },
+                });
+            }
+            if (req.Method == HttpMethod.Delete && path.StartsWith("/api/2.0/webhooks/"))
+            {
+                deletedWebhookIds.Add(path["/api/2.0/webhooks/".Length..]);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var api = new SepaApiController(
+            null!, config, new SepaCertificateService(config), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, new RevolutApiClient(bank), null!, null!, [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"));
+        api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var lost = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(Store, null, CancellationToken.None));
+        Assert.Equal(502, lost.StatusCode);
+        Assert.StartsWith("https://satflux.org/plugins/sepa-instant-qr/webhooks/revolut/", postedUrl);
+        Assert.Equal(["wh-lost"], deletedWebhookIds);
+        Assert.Null(config.GetCredentials((await config.GetSettingsAsync(Store))!).RevolutWebhookId);
+        await using (var ctx = _database.Factory.CreateContext())
+            Assert.Empty(await ctx.SepaStoreWebhooks.ToListAsync());
+
+        // A clear refusal created nothing, so there is nothing to look for
+        refuse = true;
+        listCalls = 0;
+        var refused = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(Store, null, CancellationToken.None));
+        Assert.Equal(502, refused.StatusCode);
+        Assert.Equal(0, listCalls);
+        Assert.Equal(["wh-lost"], deletedWebhookIds);
     }
 }

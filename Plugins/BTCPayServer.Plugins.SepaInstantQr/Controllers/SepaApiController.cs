@@ -17,9 +17,11 @@ using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Nop;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Revolut;
 using BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Wise;
+using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Stores;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
@@ -48,6 +50,7 @@ public class SepaApiController : ControllerBase
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
+    private readonly ISettingsAccessor<ServerSettings> _serverSettings;
     private readonly Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
 
     public SepaApiController(
@@ -61,8 +64,10 @@ public class SepaApiController : ControllerBase
         RevolutApiClient revolutApiClient,
         WiseApiClient wiseApiClient,
         WiseAccountDirectory wiseAccountDirectory,
-        IEnumerable<IPaymentConfirmationSource> confirmationSources)
+        IEnumerable<IPaymentConfirmationSource> confirmationSources,
+        ISettingsAccessor<ServerSettings> serverSettings)
     {
+        _serverSettings = serverSettings;
         _storeRepository = storeRepository;
         _configService = configService;
         _certificateService = certificateService;
@@ -409,15 +414,19 @@ public class SepaApiController : ControllerBase
         if (!credentials.HasRevolutApiKey)
             return Problem(statusCode: 400, detail: "Store the Revolut API key first.");
 
-        var baseUrl = ResolvePublicWebhookBaseUrl(request?.PublicBaseUrl);
+        var baseUrl = ApprovedWebhookBaseUrl();
         if (baseUrl is null)
-            return Problem(statusCode: 400,
-                detail: "A public HTTPS base URL is required to register a Revolut webhook.");
+            return Problem(statusCode: 400, detail: MissingBaseUrlDetail);
+        if (!MatchesApprovedBaseUrl(request?.PublicBaseUrl, baseUrl))
+            return Problem(statusCode: 400, detail: ForeignBaseUrlDetail);
 
         var previousWebhookId = credentials.RevolutWebhookId;
         var token = SepaConfigService.GenerateWebhookToken();
         var webhookUrl = $"{baseUrl}/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{token}";
 
+        // Once the create call is on its way the caller going away must not
+        // leave a subscription behind that nobody recorded, so nothing from
+        // here on is cancellable.
         RevolutWebhookSubscription subscription;
         try
         {
@@ -425,15 +434,14 @@ public class SepaApiController : ControllerBase
                 credentials,
                 webhookUrl,
                 ["TransactionCreated", "TransactionStateChanged"],
-                cancellationToken);
+                CancellationToken.None);
         }
         catch (Exception ex)
         {
+            await TryWithdrawUnrecordedRevolutWebhookAsync(ex, credentials, webhookUrl);
             return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
         }
 
-        // Revolut has accepted the subscription: from here the caller going
-        // away must not leave it half-recorded, so nothing below is cancellable.
         // The routing token and the signing secret are saved together; if that
         // save fails nothing local has changed, the previous subscription keeps
         // working and the new one is withdrawn.
@@ -444,6 +452,7 @@ public class SepaApiController : ControllerBase
                 RevolutWebhookId = subscription.Id,
                 RevolutWebhookSigningSecret = subscription.SigningSecret,
                 RevolutWebhookToken = token,
+                RevolutWebhookUrl = webhookUrl,
             });
             await _configService.SaveSettingsWithWebhookAsync(
                 settings, RevolutSource.BackendId, token, subscription.Id, CancellationToken.None);
@@ -476,7 +485,7 @@ public class SepaApiController : ControllerBase
             }
         }
 
-        return Ok(Map(settings, baseUrl));
+        return Ok(Map(settings));
     }
 
     [HttpPost("revolut/webhook/secret")]
@@ -511,6 +520,9 @@ public class SepaApiController : ControllerBase
             RevolutWebhookId = null,
             RevolutWebhookSigningSecret = secret,
             RevolutWebhookToken = token,
+            // The URL on display for this token is the one the merchant registers.
+            RevolutWebhookUrl = RevolutWebhookReadbackUrl(
+                credentials with { RevolutWebhookToken = token }, DisplayedWebhookBaseUrl()),
         });
         // Routing token and signing secret go in together or not at all.
         await _configService.SaveSettingsWithWebhookAsync(
@@ -743,10 +755,11 @@ public class SepaApiController : ControllerBase
         if (!credentials.HasWiseApiToken)
             return Problem(statusCode: 400, detail: "Store the Wise API token first.");
 
-        var baseUrl = ResolvePublicWebhookBaseUrl(request?.PublicBaseUrl);
+        var baseUrl = ApprovedWebhookBaseUrl();
         if (baseUrl is null)
-            return Problem(statusCode: 400,
-                detail: "A public HTTPS base URL is required to register a Wise webhook.");
+            return Problem(statusCode: 400, detail: MissingBaseUrlDetail);
+        if (!MatchesApprovedBaseUrl(request?.PublicBaseUrl, baseUrl))
+            return Problem(statusCode: 400, detail: ForeignBaseUrlDetail);
 
         WiseProfileContext? profileContext;
         try
@@ -780,15 +793,19 @@ public class SepaApiController : ControllerBase
         await _configService.SaveSettingsWithWebhookAsync(
             settings, WiseSource.BackendId, token, externalWebhookId: null, cancellationToken);
 
+        // Once the create call is on its way the caller going away must not
+        // leave a subscription behind that nobody recorded, so nothing from
+        // here on is cancellable.
         WiseWebhookSubscription subscription;
         try
         {
             subscription = await _wiseApiClient.CreateWebhookSubscriptionAsync(
-                credentials, profileContext.ProfileId, webhookUrl, cancellationToken);
+                credentials, profileContext.ProfileId, webhookUrl, CancellationToken.None);
         }
         catch (Exception ex)
         {
             await RestorePreviousRegistrationAsync();
+            await TryWithdrawUnrecordedWiseWebhookAsync(ex, credentials, profileContext.ProfileId, webhookUrl);
             return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
         }
 
@@ -801,6 +818,7 @@ public class SepaApiController : ControllerBase
             {
                 WiseProfileId = profileContext.ProfileId,
                 WiseWebhookId = subscription.Id,
+                WiseWebhookUrl = webhookUrl,
             });
             await _configService.SaveSettingsWithWebhookAsync(
                 settings, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
@@ -850,7 +868,7 @@ public class SepaApiController : ControllerBase
             }
         }
 
-        return Ok(Map(settings, baseUrl));
+        return Ok(Map(settings));
     }
 
     [HttpDelete("wise/webhook")]
@@ -1096,7 +1114,7 @@ public class SepaApiController : ControllerBase
         };
     }
 
-    private SepaSettingsData Map(SepaStoreSettings? settings, string? explicitPublicBaseUrl = null)
+    private SepaSettingsData Map(SepaStoreSettings? settings)
     {
         var supportedBackends = OrderedBackends();
         if (settings is null)
@@ -1119,10 +1137,8 @@ public class SepaApiController : ControllerBase
         var webhookPath = !string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
             ? $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{credentials.RevolutWebhookToken}"
             : null;
-        var resolvedBase = ResolvePublicWebhookBaseUrl(explicitPublicBaseUrl);
-        var webhookUrl = webhookPath is not null && resolvedBase is not null
-            ? resolvedBase + webhookPath
-            : null;
+        var displayedBase = DisplayedWebhookBaseUrl();
+        var webhookUrl = RevolutWebhookReadbackUrl(credentials, displayedBase);
 
         string? wiseScaPublicKeyPem = null;
         if (credentials.HasWiseScaKey)
@@ -1140,9 +1156,7 @@ public class SepaApiController : ControllerBase
         var wiseWebhookPath = !string.IsNullOrWhiteSpace(credentials.WiseWebhookToken)
             ? $"/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{credentials.WiseWebhookToken}"
             : null;
-        var wiseWebhookUrl = wiseWebhookPath is not null && resolvedBase is not null
-            ? resolvedBase + wiseWebhookPath
-            : null;
+        var wiseWebhookUrl = WiseWebhookReadbackUrl(credentials, displayedBase);
 
         return new SepaSettingsData
         {
@@ -1198,16 +1212,135 @@ public class SepaApiController : ControllerBase
         return ordered.ToArray();
     }
 
-    internal string? ResolvePublicWebhookBaseUrl(string? explicitBaseUrl)
-    {
-        var candidate = !string.IsNullOrWhiteSpace(explicitBaseUrl)
-            ? explicitBaseUrl.Trim()
-            : Request is not null && string.Equals(Request.Scheme, "https", StringComparison.OrdinalIgnoreCase) && Request.Host.HasValue
-                // PathBase carries BTCPay's configured rootpath (empty when root-hosted).
-                ? $"https://{Request.Host.Value}{Request.PathBase.Value}"
-                : null;
+    private const string MissingBaseUrlDetail =
+        "A public HTTPS Base URL is required to register a webhook. Set it in Server Settings > Branding.";
 
-        return ValidatePublicHttpsBaseUrl(candidate);
+    private const string ForeignBaseUrlDetail =
+        "publicBaseUrl does not match this server's Base URL. A webhook is registered only for the Base URL set in Server Settings > Branding.";
+
+    private string? ApprovedWebhookBaseUrl()
+        => ResolveApprovedWebhookBaseUrl(_serverSettings.Settings.BaseUrl);
+
+    private string? DisplayedWebhookBaseUrl()
+        => ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request);
+
+    /// <summary>
+    /// The only base URL a provider subscription may deliver to: the Base URL
+    /// the server administrator set. Holding store-settings permission does not
+    /// let a caller choose where a bank sends the store's payment events - and
+    /// the address of the request is the caller's to choose as well (BTCPay
+    /// honours forwarded host headers from anyone), so it approves nothing.
+    /// </summary>
+    internal static string? ResolveApprovedWebhookBaseUrl(string? serverBaseUrl)
+        => ValidatePublicHttpsBaseUrl(serverBaseUrl);
+
+    /// <summary>
+    /// The base URL to show for a webhook that is not set up yet: the server's
+    /// Base URL, or - when none is set - the origin of the current request.
+    /// For display only; nothing is registered for it.
+    /// </summary>
+    internal static string? ResolveDisplayedWebhookBaseUrl(string? serverBaseUrl, HttpRequest? request)
+    {
+        if (!string.IsNullOrWhiteSpace(serverBaseUrl))
+            return ValidatePublicHttpsBaseUrl(serverBaseUrl);
+
+        return request is not null
+               && string.Equals(request.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+               && request.Host.HasValue
+            // PathBase carries BTCPay's configured rootpath (empty when root-hosted).
+            ? ValidatePublicHttpsBaseUrl($"https://{request.Host.Value}{request.PathBase.Value}")
+            : null;
+    }
+
+    /// <summary>A caller may name the base URL it expects; it is accepted only when it is the approved one.</summary>
+    internal static bool MatchesApprovedBaseUrl(string? requestedBaseUrl, string approvedBaseUrl)
+        => string.IsNullOrWhiteSpace(requestedBaseUrl)
+           || string.Equals(ValidatePublicHttpsBaseUrl(requestedBaseUrl), approvedBaseUrl, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The webhook URL to report for a store. While a webhook is set up it is
+    /// the URL recorded for it - the one sent to the provider at registration,
+    /// or the one on display when a manual signing secret was pasted - because
+    /// that is where the provider delivers, whatever address the current
+    /// request used. Otherwise (nothing set up, nothing recorded) it is the
+    /// URL built on the base that is on display now.
+    /// </summary>
+    internal static string? WebhookReadbackUrl(
+        string? webhookPath, bool webhookSetUp, string? recordedUrl, string? displayedBaseUrl)
+    {
+        if (webhookPath is null)
+            return null;
+
+        if (webhookSetUp
+            && !string.IsNullOrWhiteSpace(recordedUrl)
+            && recordedUrl.EndsWith(webhookPath, StringComparison.Ordinal))
+            return recordedUrl;
+
+        return displayedBaseUrl is null ? null : displayedBaseUrl + webhookPath;
+    }
+
+    internal static string? RevolutWebhookReadbackUrl(SepaBackendCredentials credentials, string? displayedBaseUrl)
+        => WebhookReadbackUrl(
+            string.IsNullOrWhiteSpace(credentials.RevolutWebhookToken)
+                ? null
+                : $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{credentials.RevolutWebhookToken}",
+            credentials.HasRevolutWebhookSecret, credentials.RevolutWebhookUrl, displayedBaseUrl);
+
+    internal static string? WiseWebhookReadbackUrl(SepaBackendCredentials credentials, string? displayedBaseUrl)
+        => WebhookReadbackUrl(
+            string.IsNullOrWhiteSpace(credentials.WiseWebhookToken)
+                ? null
+                : $"/plugins/sepa-instant-qr/webhooks/{WiseSource.BackendId}/{credentials.WiseWebhookToken}",
+            !string.IsNullOrWhiteSpace(credentials.WiseWebhookId), credentials.WiseWebhookUrl, displayedBaseUrl);
+
+    /// <summary>
+    /// True when the provider answered a create call with a clear refusal, so
+    /// nothing was created. Anything else (timeout, dropped connection, an
+    /// answer that could not be read) leaves the outcome open.
+    /// </summary>
+    internal static bool ProviderRefused(Exception ex)
+        => ex is System.Net.Http.HttpRequestException { StatusCode: { } status }
+           && (int)status is >= 400 and < 500;
+
+    /// <summary>
+    /// After a create call with an open outcome: looks for a subscription that
+    /// delivers to the URL of this attempt and withdraws it. The URL carries a
+    /// token made for this attempt only, so nothing else can match. Best effort -
+    /// when the provider cannot be reached now either, the subscription stays
+    /// until it is removed in the provider's dashboard; its token routes nowhere.
+    /// </summary>
+    private async Task TryWithdrawUnrecordedRevolutWebhookAsync(
+        Exception createFailure, SepaBackendCredentials credentials, string webhookUrl)
+    {
+        if (ProviderRefused(createFailure))
+            return;
+
+        try
+        {
+            foreach (var id in await _revolutApiClient.FindWebhookIdsByUrlAsync(credentials, webhookUrl, CancellationToken.None))
+                await _revolutApiClient.DeleteWebhookAsync(credentials, id, CancellationToken.None);
+        }
+        catch
+        {
+            // Best effort, see the summary.
+        }
+    }
+
+    private async Task TryWithdrawUnrecordedWiseWebhookAsync(
+        Exception createFailure, SepaBackendCredentials credentials, long profileId, string webhookUrl)
+    {
+        if (ProviderRefused(createFailure))
+            return;
+
+        try
+        {
+            foreach (var id in await _wiseApiClient.FindWebhookSubscriptionIdsByUrlAsync(credentials, profileId, webhookUrl, CancellationToken.None))
+                await _wiseApiClient.DeleteWebhookSubscriptionAsync(credentials, profileId, id, CancellationToken.None);
+        }
+        catch
+        {
+            // Best effort, see TryWithdrawUnrecordedRevolutWebhookAsync.
+        }
     }
 
     internal static string? ValidatePublicHttpsBaseUrl(string? candidate)

@@ -144,7 +144,7 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             }
 
             var webhookMode = !string.IsNullOrWhiteSpace(credentials.WiseWebhookId)
-                ? "webhook active + 60s catch-up"
+                ? "webhook set up (delivery is not tested here) + 60s catch-up"
                 : "60s polling (no webhook)";
             var ibanSummary = normalizedStoreIban ?? resolvedIban ?? context.AccountDetails.FirstOrDefault()?.Iban ?? "?";
             return new ConfirmationTestResult(true,

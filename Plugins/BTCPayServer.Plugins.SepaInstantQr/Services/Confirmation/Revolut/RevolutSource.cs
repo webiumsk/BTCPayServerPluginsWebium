@@ -95,7 +95,7 @@ public class RevolutSource : IPollingConfirmationSource, IWebhookConfirmationSou
                     matchedIban = true;
             }
 
-            var webhookMode = credentials.HasRevolutWebhookSecret ? "webhook active + 60s catch-up" : "60s polling (no webhook)";
+            var webhookMode = credentials.HasRevolutWebhookSecret ? "webhook set up (delivery is not tested here) + 60s catch-up" : "60s polling (no webhook)";
             if (normalizedStoreIban is not null && !matchedIban)
             {
                 return new ConfirmationTestResult(false,
