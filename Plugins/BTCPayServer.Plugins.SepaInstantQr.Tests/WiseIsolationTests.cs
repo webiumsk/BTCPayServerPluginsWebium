@@ -613,11 +613,14 @@ public class WiseIsolationTests : IAsyncLifetime
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
             NullLogger<WiseSource>.Instance);
 
-        var serverSettings = new FixedServerSettings("https://satflux.org");
+        // The server's Base URL is another address; satflux.org is an alias the
+        // operator has approved, and the one this caller asks for.
+        var serverSettings = new FixedServerSettings("https://pay.example.org");
         var controller = new SepaApiController(
             null!, configService, new SepaCertificateService(configService), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
-            null!, null!, null!, apiClient, directory, [new ManualConfirmSource(), wiseSource], serverSettings);
+            null!, null!, null!, apiClient, directory, [new ManualConfirmSource(), wiseSource], serverSettings,
+            ServerConfiguration.WithWebhookAliases("https://satflux.org"));
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         // 0. A caller cannot point the subscription at a host of its choosing:
@@ -656,7 +659,7 @@ public class WiseIsolationTests : IAsyncLifetime
         var readback = Assert.IsType<SepaSettingsData>(
             Assert.IsType<OkObjectResult>(await controller.GetSettings(storeId, CancellationToken.None)).Value);
         Assert.Equal(data1.WiseWebhookUrl, readback.WiseWebhookUrl);
-        serverSettings.Settings.BaseUrl = "https://satflux.org";
+        serverSettings.Settings.BaseUrl = "https://pay.example.org";
         Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token1));
 
         // 3. Re-registering creates sub-2, rotates token, and deletes sub-1 remotely
@@ -794,7 +797,7 @@ public class WiseIsolationTests : IAsyncLifetime
             null!, configService, new SepaCertificateService(configService), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
             null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
-            new FixedServerSettings("https://satflux.org"));
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         var lost = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));

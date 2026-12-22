@@ -249,11 +249,17 @@ certificate is uploaded; upload the certificate first, then switch the
 backend. Validation errors come back as RFC 7807 problem responses.
 
 Webhook destination: `/revolut/webhook/register` and `/wise/webhook/register`
-subscribe the server's own address and nothing else - the Base URL set in
-Server Settings > Branding, which has to be a public HTTPS address. Without it
-registration is refused with 400; the address a request arrived at does not
-count, because the caller chooses it. The optional `publicBaseUrl` field is
-only a cross-check: a value naming another address is refused with 400.
+subscribe an address of this server that its operator approved, and nothing
+else. Approved are the Base URL set in Server Settings > Branding and the
+aliases listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
+`BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated, e.g.
+`https://shop.example.org;https://pay.example.net`; restart BTCPay after
+changing it). The optional `publicBaseUrl` field picks one of them; without it
+the Base URL is used. Any other address is refused with 400, and so is a
+registration when nothing is approved - the address a request arrived at does
+not count, because the caller chooses it. Only the form of an address is
+checked (HTTPS, no local name, no private IP literal); that it really leads to
+this server from the internet is for the operator to verify.
 `revolutWebhookUrl` / `wiseWebhookUrl` in the settings report the URL that was
 given to the provider at registration, also when the Base URL or the address of
 the current request has changed since.

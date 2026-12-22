@@ -47,7 +47,7 @@ public class UISepaController : Controller
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
-    private readonly BTCPayServer.Services.ISettingsAccessor<BTCPayServer.Services.ServerSettings> _serverSettings;
+    private readonly SepaWebhookDestinations _webhookDestinations;
     private readonly System.Collections.Generic.Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
 
     public UISepaController(
@@ -62,9 +62,10 @@ public class UISepaController : Controller
         WiseApiClient wiseApiClient,
         WiseAccountDirectory wiseAccountDirectory,
         System.Collections.Generic.IEnumerable<IPaymentConfirmationSource> confirmationSources,
-        BTCPayServer.Services.ISettingsAccessor<BTCPayServer.Services.ServerSettings> serverSettings)
+        BTCPayServer.Services.ISettingsAccessor<BTCPayServer.Services.ServerSettings> serverSettings,
+        Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
-        _serverSettings = serverSettings;
+        _webhookDestinations = new SepaWebhookDestinations(serverSettings, configuration);
         _storeRepository = storeRepository;
         _configService = configService;
         _certificateService = certificateService;
@@ -355,8 +356,13 @@ public class UISepaController : Controller
                 webhookToken = SepaConfigService.GenerateWebhookToken();
             // The URL on display for this token is the one the merchant registers.
             webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(
-                credentials with { RevolutWebhookToken = webhookToken },
-                SepaApiController.ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request));
+                credentials with { RevolutWebhookToken = webhookToken }, _webhookDestinations.Displayed(Request));
+            // The merchant registered what the page showed when it was loaded. If
+            // the server's address was changed in between, that is another URL:
+            // nothing is saved, the reloaded page shows the current one.
+            if (!string.IsNullOrWhiteSpace(model.RevolutWebhookUrl)
+                && !string.Equals(model.RevolutWebhookUrl.Trim(), webhookUrl, StringComparison.Ordinal))
+                return ("The webhook URL changed while this page was open. Register the URL shown now in Revolut Business, then paste its signing secret again.", null, null);
 
             route = new SepaWebhookRouteChange(RevolutSource.BackendId, webhookToken, null);
             if (replacingAuto && previousCredentials.HasRevolutApiKey)
@@ -680,7 +686,7 @@ public class UISepaController : Controller
         }
         // The same URL the Greenfield API reports: the one recorded for a
         // webhook that is set up, else the server's own Base URL.
-        var displayedBase = SepaApiController.ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request);
+        var displayedBase = _webhookDestinations.Displayed(Request);
         var webhookUrl = SepaApiController.RevolutWebhookReadbackUrl(credentials, displayedBase);
         string? wiseScaPublicKeyPem = null;
         if (credentials.HasWiseScaKey)

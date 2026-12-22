@@ -275,50 +275,67 @@ public class RevolutSourceTests
     }
 
     [Theory]
-    [InlineData("https://pay.example.org", "https://pay.example.org")]
-    [InlineData("https://pay.example.org/btcpay/", "https://pay.example.org/btcpay")]
-    [InlineData("http://localhost:14142", null)]
-    // No Base URL approves nothing: the address of the request is the caller's to choose.
-    [InlineData(null, null)]
-    [InlineData("", null)]
-    public void Webhook_destination_is_the_server_base_url_and_nothing_else(string? serverBaseUrl, string? expected)
+    // The server's Base URL first, then the aliases the operator listed.
+    [InlineData("https://pay.example.org", null, "https://pay.example.org")]
+    [InlineData("https://pay.example.org/btcpay/", "", "https://pay.example.org/btcpay")]
+    [InlineData("https://pay.example.org", "https://satflux.org", "https://pay.example.org|https://satflux.org")]
+    [InlineData("https://pay.example.org", " https://satflux.org/ ; https://shop.example.org,https://pay.example.org ", "https://pay.example.org|https://satflux.org|https://shop.example.org")]
+    [InlineData(null, "https://satflux.org", "https://satflux.org")]
+    // Entries that are not public HTTPS addresses approve nothing.
+    [InlineData("http://localhost:14142", "http://satflux.org;https://btcpay;not-a-url", "")]
+    // Nothing configured approves nothing: the address of a request is the caller's to choose.
+    [InlineData(null, null, "")]
+    public void Approved_webhook_addresses_are_the_base_url_and_the_listed_aliases(
+        string? serverBaseUrl, string? aliases, string expected)
     {
-        Assert.Equal(expected, SepaApiController.ResolveApprovedWebhookBaseUrl(serverBaseUrl));
+        Assert.Equal(expected, string.Join("|", SepaWebhookDestinations.ApprovedBaseUrls(serverBaseUrl, aliases)));
     }
 
     [Theory]
-    // The administrator's Base URL is shown, whatever address the request used.
-    [InlineData("https://pay.example.org", "https", "other.example.org", "https://pay.example.org")]
-    [InlineData("https://pay.example.org/btcpay/", "http", "btcpay", "https://pay.example.org/btcpay")]
-    // A Base URL that is not public HTTPS shows nothing - the request origin does not step in.
-    [InlineData("http://localhost:14142", "https", "pay.example.org", null)]
-    // Without a Base URL the request's own HTTPS origin is shown, as BTCPay does for its links.
-    [InlineData(null, "https", "pay.example.org", "https://pay.example.org")]
+    // No address asked for: the server's Base URL.
+    [InlineData(null, "https://pay.example.org")]
+    [InlineData("  ", "https://pay.example.org")]
+    [InlineData("https://pay.example.org", "https://pay.example.org")]
+    // An approved alias may be asked for by name.
+    [InlineData("https://SATFLUX.org/", "https://satflux.org")]
+    // Anything else is refused.
+    [InlineData("https://collector.example.org", null)]
+    [InlineData("https://satflux.org:8443", null)]
+    [InlineData("https://satflux.org/other", null)]
+    [InlineData("http://satflux.org", null)]
+    public void A_webhook_is_registered_only_for_an_approved_address(string? requested, string? expected)
+    {
+        Assert.Equal(expected, SepaWebhookDestinations.ChooseBaseUrl(
+            ["https://pay.example.org", "https://satflux.org"], requested));
+    }
+
+    [Fact]
+    public void Without_an_approved_address_no_webhook_is_registered()
+    {
+        Assert.Null(SepaWebhookDestinations.ChooseBaseUrl([], null));
+        Assert.Null(SepaWebhookDestinations.ChooseBaseUrl([], "https://collector.example.org"));
+    }
+
+    [Theory]
+    // A request that came in on an approved address is shown that address.
+    [InlineData("https://pay.example.org|https://satflux.org", "https", "satflux.org", "https://satflux.org")]
+    [InlineData("https://pay.example.org|https://satflux.org", "https", "pay.example.org", "https://pay.example.org")]
+    // Any other request is shown the server's Base URL.
+    [InlineData("https://pay.example.org|https://satflux.org", "https", "collector.example.org", "https://pay.example.org")]
+    [InlineData("https://pay.example.org|https://satflux.org", "http", "btcpay", "https://pay.example.org")]
+    // With nothing approved the request's own HTTPS origin is shown (display only).
     [InlineData("", "https", "pay.example.org", "https://pay.example.org")]
-    [InlineData(null, "http", "pay.example.org", null)]
-    [InlineData(null, "https", "btcpay", null)]
-    public void Displayed_webhook_base_is_the_server_base_url_then_the_request_origin(
-        string? serverBaseUrl, string scheme, string host, string? expected)
+    [InlineData("", "http", "pay.example.org", null)]
+    [InlineData("", "https", "btcpay", null)]
+    public void Displayed_webhook_base_follows_the_request_only_within_the_approved_addresses(
+        string approved, string scheme, string host, string? expected)
     {
         var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
         context.Request.Scheme = scheme;
         context.Request.Host = new Microsoft.AspNetCore.Http.HostString(host);
 
-        Assert.Equal(expected, SepaApiController.ResolveDisplayedWebhookBaseUrl(serverBaseUrl, context.Request));
-    }
-
-    [Theory]
-    [InlineData(null, true)]
-    [InlineData("  ", true)]
-    [InlineData("https://pay.example.org", true)]
-    [InlineData("https://PAY.example.org/", true)]
-    [InlineData("https://collector.example.org", false)]
-    [InlineData("https://pay.example.org:8443", false)]
-    [InlineData("https://pay.example.org/other", false)]
-    [InlineData("http://pay.example.org", false)]
-    public void A_requested_base_url_is_accepted_only_when_it_is_the_approved_one(string? requested, bool accepted)
-    {
-        Assert.Equal(accepted, SepaApiController.MatchesApprovedBaseUrl(requested, "https://pay.example.org"));
+        Assert.Equal(expected, SepaWebhookDestinations.DisplayedBaseUrl(
+            approved.Split('|', StringSplitOptions.RemoveEmptyEntries), context.Request));
     }
 
     [Theory]

@@ -580,7 +580,8 @@ public class RevolutIsolationTests
         var api = new SepaApiController(
             null!, config, new SepaCertificateService(config), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
-            null!, null!, client, null!, null!, [new ManualConfirmSource(), source], serverSettings);
+            null!, null!, client, null!, null!, [new ManualConfirmSource(), source], serverSettings,
+            ServerConfiguration.WithWebhookAliases());
         api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         // 1. Set credentials -> pre-provisions webhook path (not yet active in SepaStoreWebhooks)
@@ -708,7 +709,8 @@ public class RevolutIsolationTests
         var api = new SepaApiController(
             null!, config, new SepaCertificateService(config), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
-            null!, null!, null!, null!, null!, [new ManualConfirmSource()], serverSettings);
+            null!, null!, null!, null!, null!, [new ManualConfirmSource()], serverSettings,
+            ServerConfiguration.WithWebhookAliases());
         api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         // No token exists yet: the secret creates one, and the URL shown for it
@@ -774,7 +776,7 @@ public class RevolutIsolationTests
             null!, config, new SepaCertificateService(config), _database.Factory,
             new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
             null!, null!, new RevolutApiClient(bank), null!, null!, [new ManualConfirmSource()],
-            new FixedServerSettings("https://satflux.org"));
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
         api.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
 
         var lost = Assert.IsType<ObjectResult>(await api.RegisterRevolutWebhook(Store, null, CancellationToken.None));

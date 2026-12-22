@@ -24,6 +24,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 
 namespace BTCPayServer.Plugins.SepaInstantQr.Controllers;
 
@@ -50,7 +51,7 @@ public class SepaApiController : ControllerBase
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
-    private readonly ISettingsAccessor<ServerSettings> _serverSettings;
+    private readonly SepaWebhookDestinations _webhookDestinations;
     private readonly Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
 
     public SepaApiController(
@@ -65,9 +66,10 @@ public class SepaApiController : ControllerBase
         WiseApiClient wiseApiClient,
         WiseAccountDirectory wiseAccountDirectory,
         IEnumerable<IPaymentConfirmationSource> confirmationSources,
-        ISettingsAccessor<ServerSettings> serverSettings)
+        ISettingsAccessor<ServerSettings> serverSettings,
+        IConfiguration configuration)
     {
-        _serverSettings = serverSettings;
+        _webhookDestinations = new SepaWebhookDestinations(serverSettings, configuration);
         _storeRepository = storeRepository;
         _configService = configService;
         _certificateService = certificateService;
@@ -414,10 +416,11 @@ public class SepaApiController : ControllerBase
         if (!credentials.HasRevolutApiKey)
             return Problem(statusCode: 400, detail: "Store the Revolut API key first.");
 
-        var baseUrl = ApprovedWebhookBaseUrl();
-        if (baseUrl is null)
+        var approvedBaseUrls = _webhookDestinations.Approved();
+        if (approvedBaseUrls.Count == 0)
             return Problem(statusCode: 400, detail: MissingBaseUrlDetail);
-        if (!MatchesApprovedBaseUrl(request?.PublicBaseUrl, baseUrl))
+        var baseUrl = SepaWebhookDestinations.ChooseBaseUrl(approvedBaseUrls, request?.PublicBaseUrl);
+        if (baseUrl is null)
             return Problem(statusCode: 400, detail: ForeignBaseUrlDetail);
 
         var previousWebhookId = credentials.RevolutWebhookId;
@@ -755,10 +758,11 @@ public class SepaApiController : ControllerBase
         if (!credentials.HasWiseApiToken)
             return Problem(statusCode: 400, detail: "Store the Wise API token first.");
 
-        var baseUrl = ApprovedWebhookBaseUrl();
-        if (baseUrl is null)
+        var approvedBaseUrls = _webhookDestinations.Approved();
+        if (approvedBaseUrls.Count == 0)
             return Problem(statusCode: 400, detail: MissingBaseUrlDetail);
-        if (!MatchesApprovedBaseUrl(request?.PublicBaseUrl, baseUrl))
+        var baseUrl = SepaWebhookDestinations.ChooseBaseUrl(approvedBaseUrls, request?.PublicBaseUrl);
+        if (baseUrl is null)
             return Problem(statusCode: 400, detail: ForeignBaseUrlDetail);
 
         WiseProfileContext? profileContext;
@@ -1213,49 +1217,12 @@ public class SepaApiController : ControllerBase
     }
 
     private const string MissingBaseUrlDetail =
-        "A public HTTPS Base URL is required to register a webhook. Set it in Server Settings > Branding.";
+        "No public HTTPS address of this server is approved for webhooks. Set the Base URL in Server Settings > Branding.";
 
     private const string ForeignBaseUrlDetail =
-        "publicBaseUrl does not match this server's Base URL. A webhook is registered only for the Base URL set in Server Settings > Branding.";
+        "publicBaseUrl is not an approved address of this server. A webhook is registered only for the Base URL set in Server Settings > Branding or for an alias the server operator listed in SEPA_WEBHOOK_BASE_URLS (environment variable BTCPAY_SEPA_WEBHOOK_BASE_URLS).";
 
-    private string? ApprovedWebhookBaseUrl()
-        => ResolveApprovedWebhookBaseUrl(_serverSettings.Settings.BaseUrl);
-
-    private string? DisplayedWebhookBaseUrl()
-        => ResolveDisplayedWebhookBaseUrl(_serverSettings.Settings.BaseUrl, Request);
-
-    /// <summary>
-    /// The only base URL a provider subscription may deliver to: the Base URL
-    /// the server administrator set. Holding store-settings permission does not
-    /// let a caller choose where a bank sends the store's payment events - and
-    /// the address of the request is the caller's to choose as well (BTCPay
-    /// honours forwarded host headers from anyone), so it approves nothing.
-    /// </summary>
-    internal static string? ResolveApprovedWebhookBaseUrl(string? serverBaseUrl)
-        => ValidatePublicHttpsBaseUrl(serverBaseUrl);
-
-    /// <summary>
-    /// The base URL to show for a webhook that is not set up yet: the server's
-    /// Base URL, or - when none is set - the origin of the current request.
-    /// For display only; nothing is registered for it.
-    /// </summary>
-    internal static string? ResolveDisplayedWebhookBaseUrl(string? serverBaseUrl, HttpRequest? request)
-    {
-        if (!string.IsNullOrWhiteSpace(serverBaseUrl))
-            return ValidatePublicHttpsBaseUrl(serverBaseUrl);
-
-        return request is not null
-               && string.Equals(request.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-               && request.Host.HasValue
-            // PathBase carries BTCPay's configured rootpath (empty when root-hosted).
-            ? ValidatePublicHttpsBaseUrl($"https://{request.Host.Value}{request.PathBase.Value}")
-            : null;
-    }
-
-    /// <summary>A caller may name the base URL it expects; it is accepted only when it is the approved one.</summary>
-    internal static bool MatchesApprovedBaseUrl(string? requestedBaseUrl, string approvedBaseUrl)
-        => string.IsNullOrWhiteSpace(requestedBaseUrl)
-           || string.Equals(ValidatePublicHttpsBaseUrl(requestedBaseUrl), approvedBaseUrl, StringComparison.Ordinal);
+    private string? DisplayedWebhookBaseUrl() => _webhookDestinations.Displayed(Request);
 
     /// <summary>
     /// The webhook URL to report for a store. While a webhook is set up it is

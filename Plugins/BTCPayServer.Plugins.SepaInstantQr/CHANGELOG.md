@@ -70,13 +70,23 @@
     way a live credit does (the statement's IBAN wins over account details).
   - A webhook base URL may be a public IPv6 literal.
 - Webhook destination:
-  - A webhook is registered only for the server's own address: the Base URL
-    set in Server Settings > Branding. An API key with store-settings
-    permission can no longer subscribe a host of its choosing to a store's bank
-    events - neither through `publicBaseUrl`, which remains as a cross-check
-    (a different address is refused with 400), nor through the host of its
-    request. **The Base URL has to be set and has to be the public HTTPS
-    address, otherwise automatic webhook registration is refused.**
+  - A webhook is registered only for an address of this server that its
+    operator approved: the Base URL set in Server Settings > Branding, or an
+    alias listed in the new `SEPA_WEBHOOK_BASE_URLS` setting (environment
+    variable `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated).
+    An API key with store-settings permission can no longer subscribe a host of
+    its choosing to a store's bank events - neither through `publicBaseUrl`,
+    which now only picks among the approved addresses (anything else is refused
+    with 400), nor through the host of its request.
+  - **Before upgrading a server that is reached under more than one name:**
+    list every alias a control panel passes as `publicBaseUrl` in
+    `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, otherwise automatic webhook registration
+    through that alias is refused. Only the form of an address is checked
+    (HTTPS, no local name, no private IP literal); verify yourself that the
+    Base URL and every alias reach this server from the internet.
+  - On the settings page a pasted Revolut signing secret is saved only for the
+    webhook URL that was on display when the page was loaded; if the server's
+    address changed in between, the page asks to register the current URL.
   - The settings (API and page) report the URL that was given to the provider
     when the webhook was registered (for a pasted Revolut signing secret: the
     URL on display at that moment), not one rebuilt from the current request.
