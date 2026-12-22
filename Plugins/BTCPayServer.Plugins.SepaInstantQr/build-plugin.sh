@@ -29,6 +29,7 @@ if [ ! -d "$PLUGIN_PACKER" ]; then
 fi
 
 echo "Building $PLUGIN_NAME..."
+rm -rf "$PUBLISH_DIR"
 $DOTNET publish "$SCRIPT_DIR/$PLUGIN_NAME.csproj" -c Release -o "$PUBLISH_DIR"
 
 echo "Packing plugin..."

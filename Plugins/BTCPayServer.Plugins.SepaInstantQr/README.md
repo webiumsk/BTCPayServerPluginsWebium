@@ -220,12 +220,24 @@ never leave the server.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/settings` | Current settings (`configured: false` when unset) |
+| GET | `/settings` | Current settings (`configured: false` when unset; exposes `supportedBackends`) |
 | PUT | `/settings` | Create/update settings; syncs the SEPA_INSTANT payment method on the store |
 | POST | `/certificate` | Upload the eKasa certificate: `{ "pfxBase64", "pfxPassword" }` or `{ "certPem", "keyPem" }`, plus `nopEnvironment` |
 | DELETE | `/certificate` | Remove the certificate (a NOP backend falls back to `manual`) |
 | POST | `/fio-token` | Store the Fio API token: `{ "token" }` |
 | DELETE | `/fio-token` | Remove the token (a fio backend falls back to `manual`) |
+| POST | `/revolut/credentials` | Store Revolut Business API key, environment (`SANDBOX`\|`PROD`) and optional Ed25519 private key |
+| DELETE | `/revolut/credentials` | Remove Revolut credentials and webhook (a revolut backend falls back to `manual`) |
+| POST | `/revolut/signing-key/generate` | Generate an Ed25519 signing key pair; returns only `revolutPublicKeyPem` |
+| POST | `/revolut/webhook/register` | Auto-register Revolut Webhook v2 (`TransactionCreated`, `TransactionStateChanged`) for the server's Base URL (see below) |
+| POST | `/revolut/webhook/secret` | Store a manually configured Revolut webhook signing secret: `{ "signingSecret", "webhookUrl"? }` - `webhookUrl` is the URL that was registered at Revolut |
+| DELETE | `/revolut/webhook` | Remove the Revolut webhook (60 s catch-up polling remains available) |
+| POST | `/wise/credentials` | Store Wise API token, environment (`SANDBOX`\|`PROD`), optional `profileId` and optional RSA-2048 SCA private key |
+| DELETE | `/wise/credentials` | Remove Wise credentials, SCA key and webhook (a wise backend falls back to `manual`) |
+| POST | `/wise/sca-key/generate` | Generate an RSA-2048 SCA signing key pair for EEA/UK PSD2; returns only `wiseScaPublicKeyPem` |
+| DELETE | `/wise/sca-key` | Remove the stored Wise SCA key |
+| POST | `/wise/webhook/register` | Auto-register Wise `balances#credit` webhook (RSA-SHA256 verified) for the server's Base URL (see below) |
+| DELETE | `/wise/webhook` | Remove the Wise webhook (60 s catch-up polling remains available) |
 | POST | `/test` | Live test of the configured confirmation backend |
 | GET | `/payment-requests?state=pending\|review` | Awaiting/needs-review payments (newest 100) |
 | POST | `/payment-requests/report` | Amount-verified confirmation report: `{ "reference", "amount", "currency", "dedupKey"? }` - mismatches go to review |
@@ -235,6 +247,38 @@ never leave the server.
 Notes for integrators: PUT `/settings` rejects a `nop-*` backend until a
 certificate is uploaded; upload the certificate first, then switch the
 backend. Validation errors come back as RFC 7807 problem responses.
+
+Webhook destination: `/revolut/webhook/register` and `/wise/webhook/register`
+subscribe an address of this server that its operator approved, and nothing
+else. Approved are the Base URL set in Server Settings > Branding and the
+aliases listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
+`BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated, e.g.
+`https://shop.example.org;https://pay.example.net`; restart BTCPay after
+changing it). The optional `publicBaseUrl` field picks one of them; without it
+the Base URL is used. Any other address is refused with 400, and so is a
+registration when nothing is approved - the address a request arrived at does
+not count, because the caller chooses it. Only the form of an address is
+checked (HTTPS, no local name, no private IP literal); that it really leads to
+this server from the internet is for the operator to verify. With nothing
+approved no webhook URL is reported at all, so nobody is told to register one
+by hand either, and a manual signing secret is refused. A client that registers the URL at Revolut itself passes it as
+`webhookUrl` with the signing secret; it is accepted only as this store's
+webhook URL on an approved address.
+`revolutWebhookUrl` / `wiseWebhookUrl` in the settings report the URL that was
+given to the provider at registration, also when the Base URL or the address of
+the current request has changed since. That says where an existing
+subscription delivers; it is not an invitation to register an address the
+operator has withdrawn. When the reported Revolut URL is no longer on an
+approved address, `POST /revolut/webhook/secret` without `webhookUrl` is
+refused with 400 and names the URL to register instead, and the settings page
+shows that URL as the one to register.
+
+Settings writes of one store run one at a time inside a BTCPay process. Should
+a second process work on the same database, a save only applies to the
+settings as its writer read them: the write that lost is refused with 409
+(an error message on the settings page) instead of overwriting or withdrawing
+what the other one set up. That includes two first saves of a store that race
+for creating its settings.
 
 ## Development
 

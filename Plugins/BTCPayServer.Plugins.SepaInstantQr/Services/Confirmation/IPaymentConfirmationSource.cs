@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
@@ -34,9 +35,25 @@ public sealed record NopPaymentIntegrity(string AmountRaw, string DataIntegrityH
 public record ConfirmationTestResult(bool Ok, string? Message);
 
 /// <summary>
-/// Pluggable payment-confirmation backend: manual | fio | nop-mqtt |
-/// nop-rest | gocardless. v0.1 ships "manual" only; the interface is the
-/// seam the later phases implement.
+/// Raw inbound HTTP delivery handed to an <see cref="IWebhookConfirmationSource"/>.
+/// Headers are case-insensitive; RawBody is the exact UTF-8 byte payload used for
+/// cryptographic signature verification before JSON parsing.
+/// </summary>
+public sealed record WebhookDelivery(string RawBody, IReadOnlyDictionary<string, string> Headers);
+
+public enum WebhookHandlingStatus
+{
+    Ok,
+    Unauthorized,
+    BadRequest,
+    RetryableError,
+}
+
+public sealed record WebhookHandlingResult(WebhookHandlingStatus Status, string? Message = null);
+
+/// <summary>
+/// Pluggable payment-confirmation backend: manual | fio | revolut | nop-mqtt |
+/// nop-rest. Registered backends are discovered dynamically from DI.
 /// </summary>
 public interface IPaymentConfirmationSource
 {
@@ -51,8 +68,44 @@ public interface IPaymentConfirmationSource
 
     /// <summary>
     /// Optionally acquires the payment reference from the backend (NOP's
-    /// generateNewTransactionId). Null → the local generator is used.
+    /// generateNewTransactionId). Null -> the local generator is used.
     /// </summary>
     Task<string?> AcquireReferenceAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
         => Task.FromResult<string?>(null);
+}
+
+/// <summary>
+/// Confirmation source polled periodically by <see cref="SepaPollingHostedService"/>
+/// whenever a store has at least one pending payment request.
+/// </summary>
+public interface IPollingConfirmationSource : IPaymentConfirmationSource
+{
+    /// <summary>Minimum interval between consecutive poll attempts for the same store.</summary>
+    TimeSpan PollInterval { get; }
+
+    /// <summary>Polls the provider once for the given store.</summary>
+    Task PollStoreAsync(SepaStoreSettings settings, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Confirmation source that accepts real-time push webhooks through
+/// <see cref="Controllers.SepaWebhookController"/>.
+/// </summary>
+public interface IWebhookConfirmationSource : IPaymentConfirmationSource
+{
+    /// <summary>
+    /// True only for backends whose provider sends a signed registration probe
+    /// (e.g. Wise X-Test-Notification: true) before the store flips Enabled=true.
+    /// </summary>
+    bool AllowsInactiveTestProbe => false;
+
+    /// <summary>
+    /// Verifies the provider's cryptographic signature and processes an inbound
+    /// webhook delivery for the already-resolved store. Must fail closed on any
+    /// missing/invalid signature or stale timestamp.
+    /// </summary>
+    Task<WebhookHandlingResult> HandleWebhookAsync(
+        SepaStoreSettings settings,
+        WebhookDelivery delivery,
+        CancellationToken cancellationToken);
 }

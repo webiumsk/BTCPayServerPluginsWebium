@@ -3,6 +3,9 @@
 @{
     ViewData.SetActivePage("Wallets", "SEPA Instant QR", "SepaInstantQr");
     ViewData["Title"] = "SEPA Instant QR";
+    var selectedBackend = Model.Settings.ConfirmationBackend ?? "manual";
+    var isNop = selectedBackend.StartsWith("nop-", StringComparison.OrdinalIgnoreCase);
+    var isSk = string.Equals(Model.Settings.CountryProfile, "SK", StringComparison.OrdinalIgnoreCase);
 }
 
 <partial name="_StatusMessage" />
@@ -26,7 +29,7 @@
 
             <div class="form-group">
                 <label asp-for="Settings.CountryProfile" class="form-label">Country profile</label>
-                <select asp-for="Settings.CountryProfile" class="form-select w-auto">
+                <select asp-for="Settings.CountryProfile" class="form-select w-auto" data-sepa-profile-select>
                     <option value="SK">Slovakia - PayMe QR (payment link standard)</option>
                     <option value="CZ">Czechia - QR Platba (SPD)</option>
                     <option value="EU">EU generic - EPC QR (girocode)</option>
@@ -34,7 +37,7 @@
                 <div class="form-text">Determines the QR format and the payment reference style.</div>
             </div>
 
-            <div class="form-group">
+            <div class="form-group @(isSk ? "" : "d-none")" data-sepa-profile="SK">
                 <label asp-for="Settings.SkQrVariant" class="form-label">SK QR variant</label>
                 <select asp-for="Settings.SkQrVariant" class="form-select w-auto">
                     <option value="payme">PayMe link (recommended with NOP confirmation)</option>
@@ -75,13 +78,15 @@
 
             <div class="form-group">
                 <label asp-for="Settings.ConfirmationBackend" class="form-label">Payment confirmation</label>
-                <select asp-for="Settings.ConfirmationBackend" class="form-select w-auto">
+                <select asp-for="Settings.ConfirmationBackend" class="form-select w-auto" data-sepa-backend-select>
                     <option value="manual">Manual - I confirm payments in my banking app</option>
                     <option value="fio">Fio banka - API token polling (no certificates)</option>
+                    <option value="revolut">Revolut Business - real-time webhooks + polling</option>
+                    <option value="wise">Wise - real-time webhooks + polling (SCA supported)</option>
                     <option value="nop-mqtt">NOP - instant notifications (Slovakia, recommended)</option>
                     <option value="nop-rest">NOP - polling fallback (Slovakia)</option>
                 </select>
-                <div class="form-text">
+                <div class="form-text @(isNop ? "" : "d-none")" data-sepa-backend="nop">
                     NOP delivers bank-pushed confirmations within seconds for every
                     Slovak bank joined to the state QR-payments scheme. Requires the
                     eKasa cash-register certificate below and a "notification-enabled"
@@ -89,7 +94,7 @@
                 </div>
             </div>
 
-            <fieldset class="border rounded p-3 my-3">
+            <fieldset class="border rounded p-3 my-3 @(selectedBackend == "fio" ? "" : "d-none")" data-sepa-backend="fio">
                 <legend class="fs-6">Fio banka - API token</legend>
                 @if (Model.Settings.FioTokenSet)
                 {
@@ -116,7 +121,148 @@
                 </div>
             </fieldset>
 
-            <fieldset class="border rounded p-3 my-3">
+            <fieldset class="border rounded p-3 my-3 @(selectedBackend == "revolut" ? "" : "d-none")" data-sepa-backend="revolut">
+                <legend class="fs-6">Revolut Business - API key &amp; webhooks</legend>
+                @if (Model.Settings.RevolutApiKeySet)
+                {
+                    <p class="text-success mb-2">
+                        Revolut API key stored (@Model.Settings.RevolutEnvironment).
+                        @if (Model.Settings.RevolutWebhookRegistered)
+                        {
+                            <span>Webhook active.</span>
+                        }
+                    </p>
+                    <div class="form-group form-check">
+                        <input asp-for="Settings.ClearRevolutCredentials" type="checkbox" class="form-check-input" />
+                        <label asp-for="Settings.ClearRevolutCredentials" class="form-check-label">Remove stored Revolut credentials and webhook</label>
+                    </div>
+                }
+                else
+                {
+                    <p class="text-muted small">
+                        Requires a Revolut Business plan with API access (Grow or higher).
+                        Create a read-only API key in Revolut API Console; 60 s catch-up polling
+                        works out of the box and webhooks deliver near-instant confirmations.
+                        Stored encrypted; never displayed again.
+                    </p>
+                }
+                <div class="form-group">
+                    <label asp-for="Settings.RevolutEnvironment" class="form-label">Environment</label>
+                    <select asp-for="Settings.RevolutEnvironment" class="form-select w-auto">
+                        <option value="PROD">PROD - live Revolut Business</option>
+                        <option value="SANDBOX">SANDBOX - sandbox-b2b.revolut.com</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label asp-for="Settings.RevolutApiKey" class="form-label">API key</label>
+                    <input asp-for="Settings.RevolutApiKey" type="password" autocomplete="new-password" class="form-control font-monospace" />
+                    <span asp-validation-for="Settings.RevolutApiKey" class="text-danger"></span>
+                </div>
+                <div class="form-group">
+                    <label asp-for="Settings.RevolutWebhookSecret" class="form-label">Webhook signing secret (optional manual setup)</label>
+                    <input asp-for="Settings.RevolutWebhookSecret" type="password" autocomplete="new-password" class="form-control font-monospace" />
+                </div>
+                @if (!string.IsNullOrEmpty(Model.Settings.RevolutPublicKeyPem))
+                {
+                    <div class="form-group">
+                        <label class="form-label">Ed25519 public signing key</label>
+                        <textarea readonly rows="3" class="form-control font-monospace">@Model.Settings.RevolutPublicKeyPem</textarea>
+                    </div>
+                }
+                @if (!string.IsNullOrEmpty(Model.Settings.RevolutWebhookUrl))
+                {
+                    <div class="form-group">
+                        <label class="form-label">Webhook URL</label>
+                        <input type="text" readonly class="form-control font-monospace" value="@Model.Settings.RevolutWebhookUrl" />
+                        @* Sent back so a pasted signing secret is saved only for the URL that was on display. *@
+                        <input type="hidden" name="Settings.RevolutWebhookUrl" value="@Model.Settings.RevolutWebhookUrl" />
+                        <div class="form-text">Register this URL in Revolut Business (events TransactionCreated and TransactionStateChanged), then paste the signing secret above.</div>
+                    </div>
+                }
+                else if (Model.Settings.RevolutApiKeySet)
+                {
+                    <div class="form-text">No webhook URL can be shown: this server has no public HTTPS Base URL (Server Settings &gt; Branding).</div>
+                }
+                @if (!string.IsNullOrEmpty(Model.Settings.RevolutWebhookUnapprovedUrl))
+                {
+                    <div class="form-text text-warning">
+                        The webhook that is set up delivers to
+                        <span class="font-monospace">@Model.Settings.RevolutWebhookUnapprovedUrl</span>,
+                        an address this server no longer approves for webhooks. Do not register it again -
+                        a new signing secret is saved only for a URL on an approved address.
+                    </div>
+                }
+            </fieldset>
+
+            <fieldset class="border rounded p-3 my-3 @(selectedBackend == "wise" ? "" : "d-none")" data-sepa-backend="wise">
+                <legend class="fs-6">Wise - API token, SCA &amp; webhooks</legend>
+                @if (Model.Settings.WiseApiTokenSet)
+                {
+                    <p class="text-success mb-2">
+                        Wise API token stored (@Model.Settings.WiseEnvironment).
+                        @if (Model.Settings.WiseProfileId is > 0)
+                        {
+                            <span>Profile ID: @Model.Settings.WiseProfileId.</span>
+                        }
+                        @if (Model.Settings.WiseWebhookRegistered)
+                        {
+                            <span>Webhook active.</span>
+                        }
+                    </p>
+                    <div class="form-group form-check">
+                        <input asp-for="Settings.ClearWiseCredentials" type="checkbox" class="form-check-input" />
+                        <label asp-for="Settings.ClearWiseCredentials" class="form-check-label">Remove stored Wise credentials, SCA key and webhook</label>
+                    </div>
+                }
+                else
+                {
+                    <p class="text-muted small">
+                        Generate an API token in Wise (Settings -> API tokens). Where Wise asks for
+                        Strong Customer Authentication on statement requests, also generate an
+                        RSA-2048 SCA key below and upload its public key in Wise under Manage
+                        public keys. The token is stored encrypted and never displayed again.
+                    </p>
+                }
+                <p class="text-muted small">
+                    An SCA key does not make an account eligible. Wise's API documentation limits
+                    statement access with personal API tokens to accounts based in the US, Canada,
+                    Australia, New Zealand, Singapore and Malaysia. After saving, run
+                    <strong>Test confirmation backend</strong> - it reads a statement from the account -
+                    and rely on automatic Wise confirmation only when that test passes.
+                </p>
+                <div class="form-group">
+                    <label asp-for="Settings.WiseEnvironment" class="form-label">Environment</label>
+                    <select asp-for="Settings.WiseEnvironment" class="form-select w-auto">
+                        <option value="PROD">PROD - live api.wise.com</option>
+                        <option value="SANDBOX">SANDBOX - api.wise-sandbox.com</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label asp-for="Settings.WiseApiToken" class="form-label">API token</label>
+                    <input asp-for="Settings.WiseApiToken" type="password" autocomplete="new-password" class="form-control font-monospace" />
+                    <span asp-validation-for="Settings.WiseApiToken" class="text-danger"></span>
+                </div>
+                <div class="form-group">
+                    <label asp-for="Settings.WiseProfileId" class="form-label">Profile ID (optional - auto-detected when blank)</label>
+                    <input asp-for="Settings.WiseProfileId" type="number" min="1" class="form-control font-monospace w-auto" />
+                </div>
+                @if (!string.IsNullOrEmpty(Model.Settings.WiseScaPublicKeyPem))
+                {
+                    <div class="form-group">
+                        <label class="form-label">RSA-2048 SCA public key (upload to Wise -> Manage public keys)</label>
+                        <textarea readonly rows="4" class="form-control font-monospace">@Model.Settings.WiseScaPublicKeyPem</textarea>
+                    </div>
+                }
+                @if (!string.IsNullOrEmpty(Model.Settings.WiseWebhookUrl))
+                {
+                    <div class="form-group">
+                        <label class="form-label">Webhook URL</label>
+                        <input type="text" readonly class="form-control font-monospace" value="@Model.Settings.WiseWebhookUrl" />
+                    </div>
+                }
+            </fieldset>
+
+            <fieldset class="border rounded p-3 my-3 @(isNop ? "" : "d-none")" data-sepa-backend="nop">
                 <legend class="fs-6">NOP - eKasa certificate</legend>
                 @if (Model.Settings.NopCertSet)
                 {
@@ -188,9 +334,18 @@
             <button type="submit" class="btn btn-primary mt-2">Save</button>
         </form>
 
-        <form method="post" asp-action="TestBackend" asp-route-storeId="@Model.StoreId" class="mt-3">
-            <button type="submit" class="btn btn-secondary">Test confirmation backend</button>
-        </form>
+        <div class="d-flex flex-wrap gap-2 mt-3">
+            <form method="post" asp-action="TestBackend" asp-route-storeId="@Model.StoreId"
+                  class="@(selectedBackend == "manual" ? "d-none" : "")" data-sepa-backend-not="manual">
+                <button type="submit" class="btn btn-secondary">Test confirmation backend</button>
+            </form>
+            <form method="post" asp-action="GenerateWiseScaKey" asp-route-storeId="@Model.StoreId"
+                  class="@(selectedBackend == "wise" ? "" : "d-none")" data-sepa-backend="wise">
+                <button type="submit" class="btn btn-outline-secondary">
+                    @(Model.Settings.WiseScaKeySet ? "Regenerate Wise RSA-2048 SCA key" : "Generate Wise RSA-2048 SCA key")
+                </button>
+            </form>
+        </div>
 
         @if (Model.ReviewRequests.Count > 0)
         {
@@ -255,3 +410,38 @@
         }
     </div>
 </div>
+
+@section PageFootContent {
+    <script>
+        (function () {
+            const profileSelect = document.querySelector('[data-sepa-profile-select]');
+            const backendSelect = document.querySelector('[data-sepa-backend-select]');
+
+            function syncSections() {
+                if (profileSelect) {
+                    const profile = (profileSelect.value || '').toUpperCase();
+                    document.querySelectorAll('[data-sepa-profile]').forEach(function (el) {
+                        const target = (el.getAttribute('data-sepa-profile') || '').toUpperCase();
+                        el.classList.toggle('d-none', profile !== target);
+                    });
+                }
+                if (backendSelect) {
+                    const backend = (backendSelect.value || 'manual').toLowerCase();
+                    document.querySelectorAll('[data-sepa-backend]').forEach(function (el) {
+                        const target = (el.getAttribute('data-sepa-backend') || '').toLowerCase();
+                        const visible = target === 'nop' ? backend.startsWith('nop-') : backend === target;
+                        el.classList.toggle('d-none', !visible);
+                    });
+                    document.querySelectorAll('[data-sepa-backend-not]').forEach(function (el) {
+                        const excluded = (el.getAttribute('data-sepa-backend-not') || '').toLowerCase();
+                        el.classList.toggle('d-none', backend === excluded);
+                    });
+                }
+            }
+
+            if (profileSelect) profileSelect.addEventListener('change', syncSections);
+            if (backendSelect) backendSelect.addEventListener('change', syncSections);
+            syncSections();
+        })();
+    </script>
+}

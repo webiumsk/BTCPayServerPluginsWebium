@@ -46,14 +46,50 @@ public class SepaInstantQrPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<IQrPayloadBuilder, SpdPayloadBuilder>();
         services.AddSingleton<IQrPayloadBuilder, EpcQrPayloadBuilder>();
 
-        // Confirmation backends: manual + Slovak NOP (MQTT push, REST poll)
+        // Confirmation backends: manual, Fio, Revolut Business, Wise, Slovak NOP
         services.AddSingleton<IPaymentConfirmationSource, ManualConfirmSource>();
+
         services.AddSingleton<Services.Confirmation.Fio.FioApiClient>();
         services.AddSingleton<Services.Confirmation.Fio.FioTransactionProcessor>();
-        services.AddSingleton<IPaymentConfirmationSource, Services.Confirmation.Fio.FioSource>();
+        services.AddSingleton<Services.Confirmation.Fio.FioSource>();
+        services.AddSingleton<IPaymentConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Fio.FioSource>());
+        services.AddSingleton<IPollingConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Fio.FioSource>());
+
+        services.AddHttpClient("SepaRevolut", client =>
+        {
+            client.Timeout = System.TimeSpan.FromSeconds(20);
+        }).ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+        });
+        services.AddSingleton<Services.Confirmation.Revolut.RevolutApiClient>();
+        services.AddSingleton<Services.Confirmation.Revolut.RevolutAccountDirectory>();
+        services.AddSingleton<Services.Confirmation.Revolut.RevolutTransactionProcessor>();
+        services.AddSingleton<Services.Confirmation.Revolut.RevolutSource>();
+        services.AddSingleton<IPaymentConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Revolut.RevolutSource>());
+        services.AddSingleton<IPollingConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Revolut.RevolutSource>());
+        services.AddSingleton<IWebhookConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Revolut.RevolutSource>());
+
+        services.AddHttpClient("SepaWise", client =>
+        {
+            client.Timeout = System.TimeSpan.FromSeconds(20);
+        }).ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+        });
+        services.AddSingleton<Services.Confirmation.Wise.WiseApiClient>();
+        services.AddSingleton<Services.Confirmation.Wise.WiseAccountDirectory>();
+        services.AddSingleton<Services.Confirmation.Wise.WiseTransactionProcessor>();
+        services.AddSingleton<Services.Confirmation.Wise.WiseSource>();
+        services.AddSingleton<IPaymentConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Wise.WiseSource>());
+        services.AddSingleton<IPollingConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Wise.WiseSource>());
+        services.AddSingleton<IWebhookConfirmationSource>(sp => sp.GetRequiredService<Services.Confirmation.Wise.WiseSource>());
+
         services.AddSingleton<NopNotificationProcessor>();
         services.AddSingleton<IPaymentConfirmationSource, NopMqttSource>();
-        services.AddSingleton<IPaymentConfirmationSource, NopRestPollerSource>();
+        services.AddSingleton<NopRestPollerSource>();
+        services.AddSingleton<IPaymentConfirmationSource>(sp => sp.GetRequiredService<NopRestPollerSource>());
+        services.AddSingleton<IPollingConfirmationSource>(sp => sp.GetRequiredService<NopRestPollerSource>());
         services.AddSingleton<NopPublicClient>();
         services.AddHostedService<NopMqttListener>();
         services.AddHostedService<SepaPollingHostedService>();

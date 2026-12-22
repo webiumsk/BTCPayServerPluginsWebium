@@ -3,6 +3,8 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.SepaInstantQr.Data.Entities;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Fio;
 
@@ -13,17 +15,35 @@ namespace BTCPayServer.Plugins.SepaInstantQr.Services.Confirmation.Fio;
 /// (PayMe PI / bysquare ORI) or the variable symbol (CZ), and Fio exposes
 /// them back via column27/column5.
 /// </summary>
-public class FioSource : IPaymentConfirmationSource
+public class FioSource : IPollingConfirmationSource
 {
     public const string BackendId = "fio";
 
     private readonly FioApiClient _client;
     private readonly SepaConfigService _configService;
+    private readonly FioTransactionProcessor? _processor;
+    private readonly SepaMatchingService? _matchingService;
+    private readonly ILogger<FioSource> _logger;
 
-    public FioSource(FioApiClient client, SepaConfigService configService)
+    public FioSource(
+        FioApiClient client,
+        SepaConfigService configService,
+        FioTransactionProcessor processor,
+        SepaMatchingService matchingService,
+        ILogger<FioSource> logger)
     {
         _client = client;
         _configService = configService;
+        _processor = processor;
+        _matchingService = matchingService;
+        _logger = logger;
+    }
+
+    internal FioSource(FioApiClient client, SepaConfigService configService)
+    {
+        _client = client;
+        _configService = configService;
+        _logger = NullLogger<FioSource>.Instance;
     }
 
     public string Id => BackendId;
@@ -32,6 +52,66 @@ public class FioSource : IPaymentConfirmationSource
     internal TimeSpan TestTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     public bool RequiresPolling => true;
+
+    // 35 s: Fio bank minimum is 30 s per token (+ margin).
+    public TimeSpan PollInterval => TimeSpan.FromSeconds(35);
+
+    /// <summary>
+    /// Fio: the cursor ("zarážka") lives server-side per token and advances
+    /// automatically on every non-empty fetch, so there is no local checkpoint
+    /// to keep. On processing failure the cursor is rewound via set-last-id.
+    /// </summary>
+    public async Task PollStoreAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
+    {
+        if (_processor is null || _matchingService is null)
+            throw new InvalidOperationException("FioSource polling dependencies were not configured.");
+
+        var credentials = _configService.GetCredentials(settings);
+        if (!credentials.HasFioToken)
+            return;
+
+        using var document = await _client.GetLastTransactionsAsync(credentials.FioToken!, cancellationToken);
+        if (document is null)
+            return; // 30 s rate limit - next tick catches up
+
+        var previousCursor = FioTransactionProcessor.GetPreviousCursor(document);
+        long? lastProcessedId = null;
+        foreach (var movement in _processor.Parse(document))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await _matchingService.ProcessAsync(
+                    settings.StoreId, BackendId, movement.Payment, settings.AmountTolerance, cancellationToken);
+                lastProcessedId = movement.MovementId;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var rewindTo = lastProcessedId ?? previousCursor;
+                _logger.LogWarning(ex,
+                    "Fio movement {MovementId} failed for store {StoreId}; rewinding cursor to {RewindTo}",
+                    movement.MovementId, settings.StoreId, rewindTo);
+                if (rewindTo is not null)
+                {
+                    try
+                    {
+                        await _client.SetLastIdAsync(credentials.FioToken!, rewindTo.Value, cancellationToken);
+                    }
+                    catch (Exception rewindEx)
+                    {
+                        _logger.LogError(rewindEx,
+                            "Fio cursor rewind failed for store {StoreId} - movements after {RewindTo} may be lost",
+                            settings.StoreId, rewindTo);
+                    }
+                }
+                return;
+            }
+        }
+    }
 
     public async Task<ConfirmationTestResult> TestAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
     {

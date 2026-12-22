@@ -1,5 +1,163 @@
 # Changelog
 
+## 0.9.0.0 - unreleased
+
+- Pluggable confirmation foundation:
+  - Added `IPollingConfirmationSource` and refactored `SepaPollingHostedService`
+    to drive registered polling backends generically with per-backend intervals.
+  - Added `IWebhookConfirmationSource`, `SepaWebhookController`
+    (`POST /plugins/sepa-instant-qr/webhooks/{backend}/{token}`), and the
+    additive `SepaStoreWebhooks` table (SHA-256 hashed 256-bit store tokens).
+  - Exposed `supportedBackends` in Greenfield `GET settings` for consumer
+    capability discovery.
+- **Revolut Business** confirmation backend (`revolut`):
+  - Modern Business API Key authentication with optional Ed25519 request
+    signing (`Revolut-Api-Timestamp` / `Revolut-Api-Signature`) and built-in
+    Ed25519 key-pair generation (pure managed BouncyCastle).
+  - Real-time Webhook v2 push (`TransactionCreated`, `TransactionStateChanged`)
+    with HMAC-SHA256 `Revolut-Signature` + 5-minute timestamp verification and
+    authoritative transaction fetch, plus 60 s catch-up polling for pending
+    requests.
+  - Full Contract v2 isolation: only `state == "completed"` incoming credits
+    qualify, receiving IBAN is live-verified via `accounts/{id}/bank-details`
+    against the immutable original payment request IBAN, and `revolut:{id}`
+    prevents duplicate settlement across webhook and polling deliveries.
+- **Wise** confirmation backend (`wise`):
+  - Personal/Business API token authentication (`api.wise.com` /
+    `api.wise-sandbox.com`) with automatic EEA/UK PSD2 Strong Customer
+    Authentication (`x-2fa-approval` / RSA-SHA256 `X-Signature` challenge-response)
+    and built-in RSA-2048 SCA key-pair generation.
+  - Real-time `balances#credit` webhooks verified with Wise's official RSA-2048
+    public keys (`X-Signature-SHA256`) and strict `profile_id` tenant binding,
+    triggering an immediate authoritative `statement.json` sync, plus 60 s
+    catch-up polling for pending requests.
+  - Full Contract v2 isolation: only `CREDIT` deposits/transfers with structured
+    `details.paymentReference` qualify, receiving IBAN is live-verified via
+    `statement.json` `bankDetails.iban` / `/account-details`, and
+    `wise:{balanceId}:{referenceNumber}` prevents duplicate settlement.
+  - Not yet verified against a live EEA/UK account. Wise's API documentation
+    currently limits balance statement access with personal tokens to accounts
+    based in the US, Canada, Australia, New Zealand, Singapore and Malaysia.
+    "Test confirmation backend" reads a statement, so a passing test is the
+    check that an account can use this backend.
+  - Fixed a startup DI cycle between `PaymentMethodHandlerDictionary` and
+    `SepaPaymentMethodHandler` by lazily resolving confirmation sources.
+- Webhook state:
+  - Settings, credential, key and webhook actions of one store run one at a
+    time, so a slow provider call cannot be overtaken by another writer and
+    overwrite its result.
+  - The webhook routing token and the credentials it is verified with are
+    saved in one transaction. A registration the provider accepted but that
+    could not be saved is withdrawn and the previous setup stays in place.
+  - Changing the Wise profile or environment withdraws the webhook registered
+    for the old one; polling continues until a new webhook is registered. This
+    also holds when the environment is changed through `PUT settings`.
+  - Changing the Revolut environment does the same for a Revolut webhook
+    (registered automatically or by a pasted signing secret), from the settings
+    page, `PUT settings` and `POST revolut/credentials`. The webhook URL stays,
+    so it can be registered again in the new environment.
+  - Removing a webhook or clearing credentials saves the local state first and
+    only then asks the provider to withdraw the subscription, so a failed save
+    leaves the working subscription in place.
+  - While Wise is creating a replacement subscription the store reads as "no
+    webhook registered". If the process stops at that point, the store keeps
+    confirming by polling and shows that a webhook has to be registered again,
+    instead of naming a subscription it can no longer receive.
+  - The settings page saves webhook routes together with the credentials.
+  - Pasting a manual Revolut signing secret keeps the webhook URL shown on the
+    page, also when it replaces an automatically registered webhook.
+  - "Test confirmation backend" for Wise resolves the receiving IBAN the same
+    way a live credit does (the statement's IBAN wins over account details).
+  - A webhook base URL may be a public IPv6 literal.
+- Webhook destination:
+  - A webhook is registered only for an address of this server that its
+    operator approved: the Base URL set in Server Settings > Branding, or an
+    alias listed in the new `SEPA_WEBHOOK_BASE_URLS` setting (environment
+    variable `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated).
+    An API key with store-settings permission can no longer subscribe a host of
+    its choosing to a store's bank events - neither through `publicBaseUrl`,
+    which now only picks among the approved addresses (anything else is refused
+    with 400), nor through the host of its request.
+  - **Before upgrading a server that is reached under more than one name:**
+    list every alias a control panel passes as `publicBaseUrl` in
+    `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, otherwise automatic webhook registration
+    through that alias is refused. Only the form of an address is checked
+    (HTTPS, no local name, no private IP literal); verify yourself that the
+    Base URL and every alias reach this server from the internet.
+  - On the settings page a pasted Revolut signing secret is saved only for the
+    webhook URL that was on display when the page was loaded; if the server's
+    address changed in between, the page shows the current URL and asks to
+    register that one.
+  - `POST revolut/webhook/secret` takes an optional `webhookUrl`: the URL the
+    client registered at Revolut. It is recorded as the store's webhook URL and
+    refused unless it is this store's URL on an approved address.
+  - With no approved address no webhook URL is shown or reported, instead of
+    one built from the address of the request, and a manual Revolut signing
+    secret is refused: there is no URL it could belong to.
+  - When saving a newly registered Revolut or Wise webhook reports a failure,
+    the database is asked what it holds before anything is withdrawn at the
+    provider: a save that did commit is treated as the success it is, and a
+    save whose outcome cannot be read leaves both subscriptions in place and
+    says so. The same check decides what a failed attempt to put the previous
+    Wise registration back is reported as.
+  - A webhook URL on record whose address the operator has since withdrawn is
+    still reported as the place the existing subscription delivers to, but it
+    is no longer handed out for a new manual Revolut setup: the settings page
+    shows the URL on an approved address as the one to register, and a signing
+    secret (page or `POST revolut/webhook/secret` without `webhookUrl`) is not
+    saved for the withdrawn address.
+  - The settings (API and page) report the URL that was given to the provider
+    when the webhook was registered (for a pasted Revolut signing secret: the
+    URL on display at that moment), not one rebuilt from the current request.
+    "Test confirmation backend" now says that it does not test delivery.
+  - A registration whose answer did not arrive (timeout, dropped connection,
+    unreadable answer) is looked up at the provider by its one-time URL and
+    withdrawn, and a registration in progress is no longer abandoned when the
+    caller disconnects.
+- A settings save only applies to the settings as its writer read them. Within
+  one BTCPay process writes of a store already ran one at a time; a writer in a
+  second process on the same database is now refused with 409 (an error
+  message on the settings page) instead of overwriting a webhook replacement
+  or removal made in the meantime; so is the second of two first saves that
+  race for creating a store's settings. A webhook registration that loses this
+  way withdraws the subscription it has just created, and says so only when
+  the provider confirmed it - otherwise the answer asks to check the
+  provider's console.
+- A Wise webhook replacement records the subscription it replaces before the
+  new one is created. If the replacement stops half-way (the process is
+  stopped), the next registration withdraws the leftover subscription as well
+  instead of leaving it for the Wise console.
+- Polling runs one loop per backend. A slow or unreachable provider delays
+  only the stores of that backend; Fio and NOP stores keep their cadence
+  during a Wise or Revolut outage.
+- Known limits:
+  - **Downgrade:** Revolut and Wise credentials live in the same encrypted
+    record as the Fio and NOP credentials. Plugin versions before 0.9.0.0 do
+    not know the new fields and drop them the next time they save that record
+    (saving the settings page is enough). After going back to an older version and
+    saving, re-enter the Revolut/Wise credentials and register the webhook
+    again once 0.9.0.0 is installed.
+  - Removing a webhook always revokes it locally (deliveries are rejected). The
+    removal at the provider is attempted once; if it fails, delete the
+    subscription in the provider's console. The same applies to a
+    subscription left behind by a registration whose answer was lost when the
+    provider could not be reached for the lookup either; such a subscription
+    delivers to a URL of this server that routes nowhere.
+  - BTCPay is meant to run as one process per database. With a second process
+    a lost settings write is refused (see above), but the two do not wait for
+    each other: when a save reports a failure although it committed and the
+    other process changes the same store's webhook in that very moment, a
+    registration can still end up naming a subscription that was withdrawn.
+    Polling keeps settling payments in that case; register the webhook again
+    if confirmations are no longer near-instant.
+  - Removing a webhook or switching the confirmation backend does not stop a
+    delivery that is already being processed: it can still settle the payment
+    it reports, after the same checks against the bank and the invoice as any
+    other.
+  - Generating a new Wise SCA key replaces the stored one immediately. Upload
+    the new public key to Wise right away - until then statement reads that
+    need SCA fail.
+
 ## 0.8.2.0 - unreleased
 
 - Integrate account-bound confirmation with the exact BTCPay 2.4.7 host and its
