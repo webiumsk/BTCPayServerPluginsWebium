@@ -42,6 +42,31 @@
     check that an account can use this backend.
   - Fixed a startup DI cycle between `PaymentMethodHandlerDictionary` and
     `SepaPaymentMethodHandler` by lazily resolving confirmation sources.
+- Webhook state:
+  - Settings, credential, key and webhook actions of one store run one at a
+    time, so a slow provider call cannot be overtaken by another writer and
+    overwrite its result.
+  - The webhook routing token and the credentials it is verified with are
+    saved in one transaction. A registration the provider accepted but that
+    could not be saved is withdrawn and the previous setup stays in place.
+  - Changing the Wise profile or environment withdraws the webhook registered
+    for the old one; polling continues until a new webhook is registered.
+  - "Test confirmation backend" for Wise resolves the receiving IBAN the same
+    way a live credit does (the statement's IBAN wins over account details).
+  - A webhook base URL may be a public IPv6 literal.
+- Known limits:
+  - **Downgrade:** Revolut and Wise credentials live in the same encrypted
+    record as the Fio and NOP credentials. Plugin versions before 0.9.0.0 do
+    not know the new fields and drop them the next time they save that record
+    (saving the settings page is enough). After going back to an older version and
+    saving, re-enter the Revolut/Wise credentials and register the webhook
+    again once 0.9.0.0 is installed.
+  - Removing a webhook always revokes it locally (deliveries are rejected). The
+    removal at the provider is attempted once; if it fails, delete the
+    subscription in the provider's console.
+  - Generating a new Wise SCA key replaces the stored one immediately. Upload
+    the new public key to Wise right away - until then statement reads that
+    need SCA fail.
 
 ## 0.8.2.0 - unreleased
 

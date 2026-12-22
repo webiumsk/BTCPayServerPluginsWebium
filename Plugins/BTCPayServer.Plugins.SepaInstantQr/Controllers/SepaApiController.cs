@@ -84,6 +84,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPut("settings")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> UpdateSettings(
         string storeId, [FromBody] SepaUpdateSettingsRequest request, CancellationToken cancellationToken)
     {
@@ -169,6 +170,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("certificate")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> UploadCertificate(
         string storeId, [FromBody] SepaUploadCertificateRequest request, CancellationToken cancellationToken)
     {
@@ -195,6 +197,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("certificate")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> ClearCertificate(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -214,6 +217,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("fio-token")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> SetFioToken(
         string storeId, [FromBody] SepaFioTokenRequest request, CancellationToken cancellationToken)
     {
@@ -233,6 +237,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("fio-token")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> ClearFioToken(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -249,6 +254,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("revolut/credentials")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> SetRevolutCredentials(
         string storeId, [FromBody] SepaRevolutCredentialsRequest request, CancellationToken cancellationToken)
     {
@@ -311,6 +317,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("revolut/credentials")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> ClearRevolutCredentials(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -330,7 +337,6 @@ public class SepaApiController : ControllerBase
             }
         }
 
-        await _configService.DeleteWebhookAsync(storeId, RevolutSource.BackendId, cancellationToken);
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutApiKey = null,
@@ -343,11 +349,13 @@ public class SepaApiController : ControllerBase
         if (settings.ConfirmationBackend == RevolutSource.BackendId)
             settings.ConfirmationBackend = "manual";
 
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, RevolutSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
         return Ok(Map(settings));
     }
 
     [HttpPost("revolut/signing-key/generate")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> GenerateRevolutSigningKey(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -363,6 +371,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("revolut/webhook/register")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> RegisterRevolutWebhook(
         string storeId, [FromBody] SepaRevolutWebhookRegisterRequest? request, CancellationToken cancellationToken)
     {
@@ -397,21 +406,43 @@ public class SepaApiController : ControllerBase
             return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
         }
 
-        await _configService.UpsertWebhookAsync(storeId, RevolutSource.BackendId, token, subscription.Id, cancellationToken);
-        _configService.ApplyCredentials(settings, credentials with
+        // Revolut has accepted the subscription: from here the caller going
+        // away must not leave it half-recorded, so nothing below is cancellable.
+        // The routing token and the signing secret are saved together; if that
+        // save fails nothing local has changed, the previous subscription keeps
+        // working and the new one is withdrawn.
+        try
         {
-            RevolutWebhookId = subscription.Id,
-            RevolutWebhookSigningSecret = subscription.SigningSecret,
-            RevolutWebhookToken = token,
-        });
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+            _configService.ApplyCredentials(settings, credentials with
+            {
+                RevolutWebhookId = subscription.Id,
+                RevolutWebhookSigningSecret = subscription.SigningSecret,
+                RevolutWebhookToken = token,
+            });
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings, RevolutSource.BackendId, token, subscription.Id, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            try
+            {
+                await _revolutApiClient.DeleteWebhookAsync(credentials, subscription.Id, CancellationToken.None);
+            }
+            catch
+            {
+                // The unsaved subscription points at a token that routes nowhere.
+            }
+
+            return Problem(statusCode: 500,
+                detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+        }
 
         if (!string.IsNullOrWhiteSpace(previousWebhookId)
             && !string.Equals(previousWebhookId, subscription.Id, StringComparison.Ordinal))
         {
             try
             {
-                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, cancellationToken);
+                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, CancellationToken.None);
             }
             catch
             {
@@ -423,6 +454,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("revolut/webhook/secret")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> SetRevolutWebhookSecret(
         string storeId, [FromBody] SepaRevolutWebhookSecretRequest request, CancellationToken cancellationToken)
     {
@@ -446,20 +478,21 @@ public class SepaApiController : ControllerBase
             ? credentials.RevolutWebhookToken!
             : SepaConfigService.GenerateWebhookToken();
 
-        await _configService.UpsertWebhookAsync(storeId, RevolutSource.BackendId, token, externalWebhookId: null, cancellationToken);
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutWebhookId = null,
             RevolutWebhookSigningSecret = secret,
             RevolutWebhookToken = token,
         });
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        // Routing token and signing secret go in together or not at all.
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, RevolutSource.BackendId, token, externalWebhookId: null, cancellationToken);
 
         if (replacingAutoRegistered && credentials.HasRevolutApiKey)
         {
             try
             {
-                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, cancellationToken);
+                await _revolutApiClient.DeleteWebhookAsync(credentials, previousWebhookId!, CancellationToken.None);
             }
             catch
             {
@@ -471,6 +504,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("revolut/webhook")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> DeleteRevolutWebhook(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -490,19 +524,20 @@ public class SepaApiController : ControllerBase
             }
         }
 
-        await _configService.DeleteWebhookAsync(storeId, RevolutSource.BackendId, cancellationToken);
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutWebhookId = null,
             RevolutWebhookSigningSecret = null,
             RevolutWebhookToken = null,
         });
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, RevolutSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
 
         return Ok(Map(settings));
     }
 
     [HttpPost("wise/credentials")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> SetWiseCredentials(
         string storeId, [FromBody] SepaWiseCredentialsRequest request, CancellationToken cancellationToken)
     {
@@ -549,19 +584,37 @@ public class SepaApiController : ControllerBase
         if (string.IsNullOrWhiteSpace(apiToken))
             return Problem(statusCode: 400, detail: "A Wise API token is required.");
 
-        _configService.ApplyCredentials(settings, credentials with
+        var updated = credentials with
         {
             WiseApiToken = apiToken,
             WiseEnvironment = env,
             WiseProfileId = profileId,
             WiseScaPrivateKeyPem = scaKey,
-        });
+        };
 
+        // A subscription belongs to the profile and environment it was created
+        // for. When either changes, drop the local route and withdraw the
+        // subscription with the credentials that created it, so the store is not
+        // shown as webhook-registered for a profile it no longer uses. The save
+        // comes first: if it fails, the old subscription is still in place.
+        // Polling carries on; the merchant registers a webhook for the new
+        // profile when ready.
+        if (WiseWebhookTargetChanged(credentials, updated))
+        {
+            _configService.ApplyCredentials(settings, updated with { WiseWebhookId = null, WiseWebhookToken = null });
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
+            await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, CancellationToken.None);
+            return Ok(Map(settings));
+        }
+
+        _configService.ApplyCredentials(settings, updated);
         await _configService.SaveSettingsAsync(settings, cancellationToken);
         return Ok(Map(settings));
     }
 
     [HttpDelete("wise/credentials")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> ClearWiseCredentials(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -571,7 +624,6 @@ public class SepaApiController : ControllerBase
         var credentials = _configService.GetCredentials(settings);
         await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
 
-        await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, cancellationToken);
         _configService.ApplyCredentials(settings, credentials with
         {
             WiseApiToken = null,
@@ -585,11 +637,13 @@ public class SepaApiController : ControllerBase
         if (settings.ConfirmationBackend == WiseSource.BackendId)
             settings.ConfirmationBackend = "manual";
 
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
         return Ok(Map(settings));
     }
 
     [HttpPost("wise/sca-key/generate")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> GenerateWiseScaKey(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -605,6 +659,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("wise/sca-key")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> ClearWiseScaKey(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -618,6 +673,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpPost("wise/webhook/register")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> RegisterWiseWebhook(
         string storeId, [FromBody] SepaWiseWebhookRegisterRequest? request, CancellationToken cancellationToken)
     {
@@ -668,22 +724,50 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
+            await RestorePreviousRouteAsync();
+            return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
+        }
+
+        // Record the subscription id on the route and the new token in the
+        // credentials together. If that fails, withdraw the new subscription and
+        // put the previous route back - the stored credentials still describe it.
+        try
+        {
+            _configService.ApplyCredentials(settings, credentials with
+            {
+                WiseProfileId = profileContext.ProfileId,
+                WiseWebhookId = subscription.Id,
+                WiseWebhookToken = token,
+            });
+            await _configService.SaveSettingsWithWebhookAsync(
+                settings, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            try
+            {
+                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                    credentials, profileContext.ProfileId, subscription.Id, CancellationToken.None);
+            }
+            catch
+            {
+                // The route is put back below, so the unsaved subscription cannot reach the store.
+            }
+
+            await RestorePreviousRouteAsync();
+            return Problem(statusCode: 500,
+                detail: "Wise accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+        }
+
+        // Runs inside the store's write gate, so no other registration can have
+        // replaced the route between the pre-insert above and this restore.
+        async Task RestorePreviousRouteAsync()
+        {
             if (!string.IsNullOrWhiteSpace(previousWebhookToken))
                 await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, previousWebhookToken!, previousWebhookId, CancellationToken.None);
             else
                 await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, CancellationToken.None);
-
-            return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
         }
-
-        await _configService.UpsertWebhookAsync(storeId, WiseSource.BackendId, token, subscription.Id, CancellationToken.None);
-        _configService.ApplyCredentials(settings, credentials with
-        {
-            WiseProfileId = profileContext.ProfileId,
-            WiseWebhookId = subscription.Id,
-            WiseWebhookToken = token,
-        });
-        await _configService.SaveSettingsAsync(settings, CancellationToken.None);
 
         if (!string.IsNullOrWhiteSpace(previousWebhookId)
             && !string.Equals(previousWebhookId, subscription.Id, StringComparison.Ordinal))
@@ -703,6 +787,7 @@ public class SepaApiController : ControllerBase
     }
 
     [HttpDelete("wise/webhook")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> DeleteWiseWebhook(string storeId, CancellationToken cancellationToken)
     {
         var settings = await _configService.GetSettingsAsync(storeId, cancellationToken);
@@ -712,16 +797,25 @@ public class SepaApiController : ControllerBase
         var credentials = _configService.GetCredentials(settings);
         await TryDeleteRemoteWiseWebhookAsync(storeId, settings.Iban, credentials, cancellationToken);
 
-        await _configService.DeleteWebhookAsync(storeId, WiseSource.BackendId, cancellationToken);
         _configService.ApplyCredentials(settings, credentials with
         {
             WiseWebhookId = null,
             WiseWebhookToken = null,
         });
-        await _configService.SaveSettingsAsync(settings, cancellationToken);
+        await _configService.SaveSettingsWithWebhookAsync(
+            settings, WiseSource.BackendId, rawToken: null, externalWebhookId: null, cancellationToken);
 
         return Ok(Map(settings));
     }
+
+    /// <summary>
+    /// True when a registered Wise webhook would be left pointing at a profile
+    /// or environment the updated credentials no longer use.
+    /// </summary>
+    internal static bool WiseWebhookTargetChanged(SepaBackendCredentials current, SepaBackendCredentials updated)
+        => (!string.IsNullOrWhiteSpace(current.WiseWebhookId) || !string.IsNullOrWhiteSpace(current.WiseWebhookToken))
+           && (current.WiseProfileId != updated.WiseProfileId
+               || !string.Equals(current.WiseEnvironment, updated.WiseEnvironment, StringComparison.OrdinalIgnoreCase));
 
     private async Task TryDeleteRemoteWiseWebhookAsync(
         string storeId, string? storeIban, SepaBackendCredentials credentials, CancellationToken cancellationToken)
@@ -1047,18 +1141,25 @@ public class SepaApiController : ControllerBase
         if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
             return null;
 
-        var host = uri.Host.Trim().TrimEnd('.').ToLowerInvariant();
-        if (string.IsNullOrEmpty(host)
-            || host == "localhost"
-            || host.EndsWith(".localhost", StringComparison.Ordinal)
-            || host.EndsWith(".local", StringComparison.Ordinal)
-            || host.EndsWith(".localdomain", StringComparison.Ordinal)
-            || host.EndsWith(".internal", StringComparison.Ordinal)
-            || !host.Contains('.'))
-            return null;
-
-        if (System.Net.IPAddress.TryParse(host, out var ip) && IsNonPublicAddress(ip))
-            return null;
+        // IP literals are judged by address range; the dotted-name rules below
+        // are for DNS names only (an IPv6 literal has no dot at all).
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+        {
+            if (!System.Net.IPAddress.TryParse(uri.DnsSafeHost, out var ip) || IsNonPublicAddress(ip))
+                return null;
+        }
+        else
+        {
+            var host = uri.Host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (string.IsNullOrEmpty(host)
+                || host == "localhost"
+                || host.EndsWith(".localhost", StringComparison.Ordinal)
+                || host.EndsWith(".local", StringComparison.Ordinal)
+                || host.EndsWith(".localdomain", StringComparison.Ordinal)
+                || host.EndsWith(".internal", StringComparison.Ordinal)
+                || !host.Contains('.'))
+                return null;
+        }
 
         var builder = new UriBuilder(uri.Scheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port, uri.AbsolutePath.TrimEnd('/'));
         return builder.Uri.AbsoluteUri.TrimEnd('/');
@@ -1080,6 +1181,16 @@ public class SepaApiController : ControllerBase
             return true;
 
         var bytes = ip.GetAddressBytes();
+        if (bytes.Length == 16)
+        {
+            // Documentation (2001:db8::/32), 6to4 (2002::/16) and NAT64
+            // (64:ff9b::/96) are not addresses a provider can deliver to, and the
+            // last two can wrap a private IPv4 address.
+            return (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8)
+                   || (bytes[0] == 0x20 && bytes[1] == 0x02)
+                   || (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b);
+        }
+
         if (bytes.Length == 4)
         {
             return bytes[0] == 0

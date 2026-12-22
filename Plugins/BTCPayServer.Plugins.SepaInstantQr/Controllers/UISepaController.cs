@@ -86,6 +86,7 @@ public class UISepaController : Controller
     }
 
     [HttpPost("")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> Settings(
         string storeId,
         // The view binds fields as "Settings.X" (page model) - without the
@@ -397,32 +398,7 @@ public class UISepaController : Controller
             if (settings.ConfirmationBackend == WiseSource.BackendId)
                 settings.ConfirmationBackend = "manual";
 
-            return (null, async () =>
-            {
-                await _configService.DeleteWebhookAsync(settings.StoreId, WiseSource.BackendId);
-                if (previousCredentials.HasWiseApiToken && !string.IsNullOrWhiteSpace(previousCredentials.WiseWebhookId))
-                {
-                    try
-                    {
-                        var profileId = previousCredentials.WiseProfileId;
-                        if (profileId is not > 0)
-                        {
-                            var ctx = await _wiseAccountDirectory.ResolveProfileContextAsync(
-                                settings.StoreId, previousCredentials, settings.Iban, forceRefresh: false, CancellationToken.None);
-                            profileId = ctx?.ProfileId;
-                        }
-                        if (profileId is > 0)
-                        {
-                            await _wiseApiClient.DeleteWebhookSubscriptionAsync(
-                                previousCredentials, profileId.Value, previousCredentials.WiseWebhookId!, CancellationToken.None);
-                        }
-                    }
-                    catch
-                    {
-                        // Best-effort remote cleanup.
-                    }
-                }
-            });
+            return (null, () => RetireWiseWebhookAsync(settings, previousCredentials));
         }
 
         var apiToken = credentials.WiseApiToken;
@@ -444,18 +420,61 @@ public class UISepaController : Controller
             || env != credentials.WiseEnvironment
             || profileId != credentials.WiseProfileId)
         {
-            _configService.ApplyCredentials(settings, credentials with
+            var updated = credentials with
             {
                 WiseApiToken = apiToken,
                 WiseEnvironment = env,
                 WiseProfileId = profileId,
-            });
+            };
+
+            // Same rule as the Greenfield API: a webhook registered for another
+            // profile or environment is withdrawn instead of staying marked as
+            // registered. Polling carries on until a new webhook is registered.
+            if (SepaApiController.WiseWebhookTargetChanged(credentials, updated))
+            {
+                _configService.ApplyCredentials(settings, updated with { WiseWebhookId = null, WiseWebhookToken = null });
+                return (null, () => RetireWiseWebhookAsync(settings, credentials));
+            }
+
+            _configService.ApplyCredentials(settings, updated);
         }
 
         return (null, null);
     }
 
+    /// <summary>
+    /// Drops the local Wise webhook route and withdraws the subscription at
+    /// Wise with the credentials (and profile) that created it.
+    /// </summary>
+    private async Task RetireWiseWebhookAsync(SepaStoreSettings settings, SepaBackendCredentials previousCredentials)
+    {
+        await _configService.DeleteWebhookAsync(settings.StoreId, WiseSource.BackendId);
+        if (!previousCredentials.HasWiseApiToken || string.IsNullOrWhiteSpace(previousCredentials.WiseWebhookId))
+            return;
+
+        try
+        {
+            var profileId = previousCredentials.WiseProfileId;
+            if (profileId is not > 0)
+            {
+                var ctx = await _wiseAccountDirectory.ResolveProfileContextAsync(
+                    settings.StoreId, previousCredentials, settings.Iban, forceRefresh: false, CancellationToken.None);
+                profileId = ctx?.ProfileId;
+            }
+            if (profileId is > 0)
+            {
+                await _wiseApiClient.DeleteWebhookSubscriptionAsync(
+                    previousCredentials, profileId.Value, previousCredentials.WiseWebhookId!, CancellationToken.None);
+            }
+        }
+        catch
+        {
+            // Best-effort remote cleanup.
+        }
+    }
+
     [HttpPost("wise/generate-sca-key")]
+    [SerializeStoreWrites]
     public async Task<IActionResult> GenerateWiseScaKey(string storeId)
     {
         var settings = await _configService.GetSettingsAsync(storeId);

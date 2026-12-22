@@ -33,6 +33,7 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
     private static readonly TimeSpan PollOverlap = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan MaxPendingLookback = TimeSpan.FromHours(24);
     private static readonly TimeSpan WebhookLookback = TimeSpan.FromMinutes(15);
+    private const int MaxTestProbeBalances = 5;
 
     private readonly WiseApiClient _client;
     private readonly WiseAccountDirectory _accountDirectory;
@@ -100,40 +101,57 @@ public class WiseSource : IPollingConfirmationSource, IWebhookConfirmationSource
             var normalizedStoreIban = IbanValidator.IsValid(settings.Iban)
                 ? IbanValidator.Normalize(settings.Iban)
                 : null;
-            var matchedIban = normalizedStoreIban is not null
-                && context.AccountDetails.Any(d => string.Equals(d.Iban, normalizedStoreIban, StringComparison.Ordinal));
 
             // Probe a tiny 1-minute balance statement to verify statement access
             // and EEA/UK SCA RSA key signing before the merchant enables live payments.
-            var probeBalance = matchingBalances.First();
+            // The receiving IBAN is resolved exactly as a live credit resolves it
+            // (ResolveVerifiedIban: the statement's own IBAN wins over account
+            // details), so the test cannot pass on an IBAN that settlement would
+            // not accept. With several balances of the currency, one of them has
+            // to resolve to the store IBAN.
             var now = UtcNow();
-            string? statementIban = null;
-            using (var statement = await _client.GetBalanceStatementAsync(
-                       credentials, context.ProfileId, probeBalance.Id, probeBalance.Currency,
-                       now - TimeSpan.FromMinutes(1), now, cancellationToken))
+            string? resolvedIban = null;
+            var ibanConfirmed = false;
+            foreach (var probeBalance in matchingBalances.Take(MaxTestProbeBalances))
             {
-                if (statement.RootElement.TryGetProperty("bankDetails", out var bd)
-                    && bd.ValueKind == JsonValueKind.Object
-                    && bd.TryGetProperty("iban", out var ibanEl)
-                    && ibanEl.ValueKind == JsonValueKind.String
-                    && IbanValidator.IsValid(ibanEl.GetString()))
+                string? statementIban = null;
+                using (var statement = await _client.GetBalanceStatementAsync(
+                           credentials, context.ProfileId, probeBalance.Id, probeBalance.Currency,
+                           now - TimeSpan.FromMinutes(1), now, cancellationToken))
                 {
-                    statementIban = IbanValidator.Normalize(ibanEl.GetString()!);
+                    if (statement.RootElement.TryGetProperty("bankDetails", out var bd)
+                        && bd.ValueKind == JsonValueKind.Object
+                        && bd.TryGetProperty("iban", out var ibanEl)
+                        && ibanEl.ValueKind == JsonValueKind.String)
+                    {
+                        statementIban = ibanEl.GetString();
+                    }
+                }
+
+                var balanceIban = WiseAccountDirectory.ResolveVerifiedIban(
+                    context, probeBalance.Id, probeBalance.Currency, statementIban, normalizedStoreIban);
+                resolvedIban ??= balanceIban;
+                if (normalizedStoreIban is null)
+                    break; // statement access is all that can be checked without a valid store IBAN
+
+                if (string.Equals(balanceIban, normalizedStoreIban, StringComparison.Ordinal))
+                {
+                    resolvedIban = balanceIban;
+                    ibanConfirmed = true;
+                    break;
                 }
             }
 
-            if (normalizedStoreIban is not null
-                && !matchedIban
-                && !string.Equals(statementIban, normalizedStoreIban, StringComparison.Ordinal))
+            if (normalizedStoreIban is not null && !ibanConfirmed)
             {
                 return new ConfirmationTestResult(false,
-                    $"Wise {credentials.WiseEnvironment} connected (profile {context.ProfileId}, statements OK), but the configured store IBAN {normalizedStoreIban} was not found among Wise bank details. Automatic settlement would go to manual review.");
+                    $"Wise {credentials.WiseEnvironment} connected (profile {context.ProfileId}, statements OK), but the configured store IBAN {normalizedStoreIban} is not the receiving IBAN Wise reports for its {string.Join("/", supportedCurrencies)} balance{(resolvedIban is null ? "" : $" ({resolvedIban})")}. Automatic settlement would go to manual review.");
             }
 
             var webhookMode = !string.IsNullOrWhiteSpace(credentials.WiseWebhookId)
                 ? "webhook active + 60s catch-up"
                 : "60s polling (no webhook)";
-            var ibanSummary = normalizedStoreIban ?? statementIban ?? context.AccountDetails.FirstOrDefault()?.Iban ?? "?";
+            var ibanSummary = normalizedStoreIban ?? resolvedIban ?? context.AccountDetails.FirstOrDefault()?.Iban ?? "?";
             return new ConfirmationTestResult(true,
                 $"Wise {credentials.WiseEnvironment} OK - profile {context.ProfileId} ({context.ProfileName}), IBAN {ibanSummary} & statements verified ({webhookMode}).");
         }

@@ -52,6 +52,11 @@ public sealed class SepaIsolationDatabase : IAsyncLifetime
         await reader.DisposeAsync();
         Factory = new SepaDbContextFactory(Options.Create(new DatabaseOptions { ConnectionString = raw }));
         await using var context = Factory.CreateContext();
+        // A database kept from the earlier EnsureCreated fixture has the tables
+        // but no migration history, and Migrate would stop at the first CREATE
+        // TABLE. The target is disposable (checked above), so start it over.
+        if (!(await context.Database.GetAppliedMigrationsAsync()).Any())
+            await context.Database.ExecuteSqlRawAsync("DROP SCHEMA IF EXISTS \"BTCPayServer.Plugins.SepaInstantQr\" CASCADE");
         await context.Database.MigrateAsync();
     }
 

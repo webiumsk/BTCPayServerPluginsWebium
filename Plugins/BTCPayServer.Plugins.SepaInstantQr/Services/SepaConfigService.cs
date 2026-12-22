@@ -47,9 +47,84 @@ public class SepaConfigService
         return settings is { Enabled: true } ? settings : null;
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> StoreWriteGates = new();
+
+    /// <summary>
+    /// Serializes settings/credential writers of one store. Every writer reads
+    /// the settings row, changes a copy and saves it back, so two of them
+    /// running at once would overwrite each other's credentials or webhook
+    /// state. Dispose the returned handle to let the next writer in.
+    /// </summary>
+    public static async Task<IDisposable> EnterStoreWriteAsync(string storeId, CancellationToken cancellationToken = default)
+    {
+        var gate = StoreWriteGates.GetOrAdd(storeId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        return new StoreWriteHandle(gate);
+    }
+
+    private sealed class StoreWriteHandle(SemaphoreSlim gate) : IDisposable
+    {
+        private SemaphoreSlim? _gate = gate;
+
+        public void Dispose() => Interlocked.Exchange(ref _gate, null)?.Release();
+    }
+
     public async Task SaveSettingsAsync(SepaStoreSettings settings, CancellationToken cancellationToken = default)
     {
         await using var ctx = _dbContextFactory.CreateContext();
+        await StageSettingsAsync(ctx, settings, cancellationToken);
+        await ctx.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Saves the settings (with their credentials) and the webhook routing row
+    /// of one backend in a single transaction, so the token a delivery is
+    /// routed by and the secret it is verified with never disagree. A null
+    /// <paramref name="rawToken"/> removes the routing row.
+    /// </summary>
+    public async Task SaveSettingsWithWebhookAsync(
+        SepaStoreSettings settings,
+        string backend,
+        string? rawToken,
+        string? externalWebhookId,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedBackend = backend.Trim().ToLowerInvariant();
+        await using var ctx = _dbContextFactory.CreateContext();
+        await StageSettingsAsync(ctx, settings, cancellationToken);
+
+        var row = await ctx.SepaStoreWebhooks
+            .FirstOrDefaultAsync(w => w.StoreId == settings.StoreId && w.Backend == normalizedBackend, cancellationToken);
+        if (rawToken is null)
+        {
+            if (row is not null)
+                ctx.SepaStoreWebhooks.Remove(row);
+        }
+        else if (row is null)
+        {
+            await ctx.SepaStoreWebhooks.AddAsync(new SepaStoreWebhook
+            {
+                StoreId = settings.StoreId,
+                Backend = normalizedBackend,
+                TokenHash = HashWebhookToken(rawToken),
+                ExternalWebhookId = externalWebhookId,
+                CreatedAt = DateTimeOffset.UtcNow,
+            }, cancellationToken);
+        }
+        else
+        {
+            row.TokenHash = HashWebhookToken(rawToken);
+            row.ExternalWebhookId = externalWebhookId;
+            row.UpdatedAt = DateTimeOffset.UtcNow;
+        }
+
+        // One SaveChanges = one database transaction for both rows.
+        await ctx.SaveChangesAsync(cancellationToken);
+    }
+
+    private static async Task StageSettingsAsync(
+        SepaDbContext ctx, SepaStoreSettings settings, CancellationToken cancellationToken)
+    {
         var existing = await ctx.SepaStoreSettings.FindAsync([settings.StoreId], cancellationToken);
         if (existing is null)
         {
@@ -77,8 +152,6 @@ public class SepaConfigService
                 existing.EncryptedCredentialsJson = settings.EncryptedCredentialsJson;
             existing.UpdatedAt = DateTimeOffset.UtcNow;
         }
-
-        await ctx.SaveChangesAsync(cancellationToken);
     }
 
     /// <summary>Encrypts a credentials JSON blob at rest (never logged).</summary>

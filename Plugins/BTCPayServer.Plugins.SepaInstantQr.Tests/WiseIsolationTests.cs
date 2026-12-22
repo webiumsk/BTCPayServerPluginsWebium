@@ -556,6 +556,7 @@ public class WiseIsolationTests : IAsyncLifetime
         var failSubscribe = true;
         string? observedTokenDuringSubscribe = null;
         var deletedSubscriptionIds = new List<string>();
+        var deletedSubscriptionPaths = new List<string>();
         var nextSubNum = 0;
 
         var httpHandler = new MockWiseHandler(req =>
@@ -586,6 +587,7 @@ public class WiseIsolationTests : IAsyncLifetime
             if (req.Method == HttpMethod.Delete && path.Contains("/subscriptions/"))
             {
                 deletedSubscriptionIds.Add(path.Split('/').Last());
+                deletedSubscriptionPaths.Add(path);
                 return new HttpResponseMessage(HttpStatusCode.NoContent);
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -628,6 +630,81 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.True(data2.WiseWebhookRegistered);
         Assert.Contains("sub-1", deletedSubscriptionIds);
         Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token1));
+        var token2 = observedTokenDuringSubscribe!;
+
+        // 4. Saving credentials with the same profile keeps the subscription
+        var same = Assert.IsType<OkObjectResult>(await controller.SetWiseCredentials(
+            storeId, new SepaWiseCredentialsRequest { ProfileId = 777 }, CancellationToken.None));
+        Assert.True(Assert.IsType<SepaSettingsData>(same.Value).WiseWebhookRegistered);
+        Assert.Equal(storeId, await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token2));
+        Assert.DoesNotContain("sub-2", deletedSubscriptionIds);
+
+        // 5. Moving to another profile withdraws sub-2 at the profile that owns
+        //    it and drops the local route - the store is not left marked as
+        //    registered for a profile it no longer uses
+        var moved = Assert.IsType<OkObjectResult>(await controller.SetWiseCredentials(
+            storeId, new SepaWiseCredentialsRequest { ProfileId = 778 }, CancellationToken.None));
+        var movedData = Assert.IsType<SepaSettingsData>(moved.Value);
+        Assert.False(movedData.WiseWebhookRegistered);
+        Assert.Equal(778, movedData.WiseProfileId);
+        Assert.Contains(deletedSubscriptionPaths, p => p.Contains("/profiles/777/") && p.EndsWith("/sub-2"));
+        Assert.Null(await configService.FindWebhookOwnerAsync(WiseSource.BackendId, token2));
+        var storedAfterMove = configService.GetCredentials((await configService.GetSettingsAsync(storeId))!);
+        Assert.Null(storedAfterMove.WiseWebhookId);
+        Assert.Null(storedAfterMove.WiseWebhookToken);
+        Assert.Equal("wise-token-lifecycle-12345", storedAfterMove.WiseApiToken);
+    }
+
+    [Theory]
+    [InlineData(StoreBIban, false)]
+    [InlineData(StoreAIban, true)]
+    public async Task WiseTest_ResolvesTheIbanStatementFirst_LikeLiveSettlement(string statementIban, bool expectedOk)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "wise-test-precedence-" + (expectedOk ? "ok" : "conflict"),
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Test Precedence",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-precedence-12345",
+            WiseProfileId = 555,
+        });
+
+        // Account details list the store IBAN without a balance link; the
+        // statement of the only EUR balance names its own IBAN. A live credit
+        // settles by the statement IBAN, so the test has to judge by it too.
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":555,"type":"BUSINESS","fullName":"Precedence"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":{\"code\":\"EUR\"},\"receiveOptions\":[{\"details\":[{\"type\":\"IBAN\",\"body\":\"" + StoreAIban + "\"},{\"type\":\"IBAN\",\"body\":\"" + StoreBIban + "\"}]}]}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":333,"currency":"EUR","type":"STANDARD"}]""");
+            if (path.EndsWith("/statement.json"))
+                return JsonOk("{\"bankDetails\":{\"iban\":\"" + statementIban + "\"},\"transactions\":[]}");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var wiseSource = new WiseSource(
+            apiClient, new WiseAccountDirectory(apiClient), new WiseTransactionProcessor(), configService, _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            NullLogger<WiseSource>.Instance);
+
+        var result = await wiseSource.TestAsync(settings, CancellationToken.None);
+
+        Assert.Equal(expectedOk, result.Ok);
+        if (!expectedOk)
+            Assert.Contains(StoreBIban, result.Message);
     }
 
     private static HttpResponseMessage JsonOk(string json)
