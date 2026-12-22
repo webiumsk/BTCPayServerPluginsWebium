@@ -96,7 +96,7 @@ public class SepaConfigService
     /// Same as <see cref="SaveSettingsWithWebhookAsync"/> for several backends
     /// at once (the settings page can change Revolut and Wise in one save).
     /// </summary>
-    public async Task SaveSettingsWithWebhooksAsync(
+    public virtual async Task SaveSettingsWithWebhooksAsync(
         SepaStoreSettings settings,
         IReadOnlyCollection<SepaWebhookRouteChange> routes,
         CancellationToken cancellationToken = default)

@@ -179,6 +179,10 @@
                         <div class="form-text">Register this URL in Revolut Business (events TransactionCreated and TransactionStateChanged), then paste the signing secret above.</div>
                     </div>
                 }
+                else if (Model.Settings.RevolutApiKeySet)
+                {
+                    <div class="form-text">No webhook URL can be shown: this server has no public HTTPS Base URL (Server Settings &gt; Branding).</div>
+                }
             </fieldset>
 
             <fieldset class="border rounded p-3 my-3 @(selectedBackend == "wise" ? "" : "d-none")" data-sepa-backend="wise">

@@ -105,9 +105,7 @@ public class UISepaController : Controller
 
         if (!ModelState.IsValid)
         {
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         var settings = await _configService.GetSettingsAsync(storeId) ?? new SepaStoreSettings { StoreId = storeId };
@@ -127,36 +125,28 @@ public class UISepaController : Controller
 
         if (!await ApplyNopCertificateAsync(settings, model))
         {
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         var fioError = await ApplyFioTokenAsync(settings, model, cancellationToken: default);
         if (fioError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.FioToken)}", fioError);
-            var fioPage = await BuildPageModelAsync(storeId);
-            fioPage.Settings = model;
-            return View(fioPage);
+            return await RedisplayAsync(storeId, model);
         }
 
         var (revolutError, revolutRoute, revolutCleanup) = PrepareRevolutSettings(settings, model);
         if (revolutError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.RevolutApiKey)}", revolutError);
-            var revolutPage = await BuildPageModelAsync(storeId);
-            revolutPage.Settings = model;
-            return View(revolutPage);
+            return await RedisplayAsync(storeId, model);
         }
 
         var (wiseError, wiseRoute, wiseCleanup) = PrepareWiseSettings(settings, model, storedIban);
         if (wiseError is not null)
         {
             ModelState.AddModelError($"Settings.{nameof(model.WiseApiToken)}", wiseError);
-            var wisePage = await BuildPageModelAsync(storeId);
-            wisePage.Settings = model;
-            return View(wisePage);
+            return await RedisplayAsync(storeId, model);
         }
 
         if (model.ConfirmationBackend == Services.Confirmation.Fio.FioSource.BackendId
@@ -164,9 +154,7 @@ public class UISepaController : Controller
         {
             ModelState.AddModelError($"Settings.{nameof(model.FioToken)}",
                 "The Fio backend needs an API token - generate one in Fio internetbanking (read-only scope) and paste it here.");
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         if (settings.ConfirmationBackend == RevolutSource.BackendId
@@ -174,9 +162,7 @@ public class UISepaController : Controller
         {
             ModelState.AddModelError($"Settings.{nameof(model.RevolutApiKey)}",
                 "The Revolut Business backend needs an API key - paste one from the Revolut API Console below.");
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         if (settings.ConfirmationBackend == WiseSource.BackendId
@@ -184,9 +170,7 @@ public class UISepaController : Controller
         {
             ModelState.AddModelError($"Settings.{nameof(model.WiseApiToken)}",
                 "The Wise backend needs an API token - generate one in Wise Settings -> API tokens and paste it below.");
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         if (model.ConfirmationBackend.StartsWith("nop-", StringComparison.Ordinal)
@@ -194,9 +178,7 @@ public class UISepaController : Controller
         {
             ModelState.AddModelError(NopCertFieldKey,
                 "NOP backends need the eKasa cash-register certificate - upload it below.");
-            var page = await BuildPageModelAsync(storeId);
-            page.Settings = model;
-            return View(page);
+            return await RedisplayAsync(storeId, model);
         }
 
         // Credentials and the webhook routes they describe go in together;
@@ -226,6 +208,20 @@ public class UISepaController : Controller
             Message = "SEPA Instant QR settings saved.",
         });
         return RedirectToAction(nameof(Settings), new { storeId });
+    }
+
+    /// <summary>
+    /// Shows the page again with what was submitted. The webhook URLs are the
+    /// server's to state, so the rebuilt ones replace whatever the form sent
+    /// back - after a stale-URL refusal the merchant sees the current URL.
+    /// </summary>
+    private async Task<IActionResult> RedisplayAsync(string storeId, SepaSettingsViewModel submitted)
+    {
+        var page = await BuildPageModelAsync(storeId);
+        submitted.RevolutWebhookUrl = page.Settings.RevolutWebhookUrl;
+        submitted.WiseWebhookUrl = page.Settings.WiseWebhookUrl;
+        page.Settings = submitted;
+        return View(page);
     }
 
     /// <summary>

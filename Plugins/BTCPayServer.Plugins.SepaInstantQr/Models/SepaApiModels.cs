@@ -144,6 +144,15 @@ public class SepaRevolutWebhookSecretRequest
     [Required]
     [MaxLength(256)]
     public string SigningSecret { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional: the webhook URL that was registered at Revolut for this
+    /// secret (as read from <c>revolutWebhookUrl</c>). It is recorded as the
+    /// store's webhook URL; a URL that is not this store's on an approved
+    /// address of the server is refused.
+    /// </summary>
+    [MaxLength(512)]
+    public string? WebhookUrl { get; set; }
 }
 
 /// <summary>Write-only Wise credentials (API token, optional explicit profile ID, optional RSA-2048 SCA private key).</summary>

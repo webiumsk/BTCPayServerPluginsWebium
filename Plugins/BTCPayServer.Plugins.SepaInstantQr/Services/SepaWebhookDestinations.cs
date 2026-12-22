@@ -72,8 +72,9 @@ public sealed class SepaWebhookDestinations
     /// <summary>
     /// For a webhook that is not set up yet: the address the request came in
     /// on when that is an approved one (so an alias shows its own URL), else
-    /// the first approved address. With nothing approved the request's own
-    /// HTTPS origin is shown - for display only, nothing is registered for it.
+    /// the first approved address. With nothing approved there is no URL to
+    /// show: a merchant must not be told to register one the operator has not
+    /// approved.
     /// </summary>
     internal static string? DisplayedBaseUrl(IReadOnlyList<string> approved, HttpRequest? request)
     {
@@ -87,6 +88,18 @@ public sealed class SepaWebhookDestinations
         if (origin is not null && approved.Contains(origin, StringComparer.Ordinal))
             return origin;
 
-        return approved.Count > 0 ? approved[0] : origin;
+        return approved.Count > 0 ? approved[0] : null;
+    }
+
+    /// <summary>
+    /// A webhook URL a client says it registered at the provider: accepted
+    /// (and returned in its normal form) only when it is the given webhook path
+    /// on an approved address.
+    /// </summary>
+    internal static string? MatchWebhookUrl(IReadOnlyList<string> approved, string webhookPath, string? statedUrl)
+    {
+        var stated = statedUrl?.Trim();
+        return approved.Select(baseUrl => baseUrl + webhookPath)
+            .FirstOrDefault(url => string.Equals(url, stated, StringComparison.Ordinal));
     }
 }

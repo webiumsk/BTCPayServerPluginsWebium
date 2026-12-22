@@ -86,7 +86,17 @@
     Base URL and every alias reach this server from the internet.
   - On the settings page a pasted Revolut signing secret is saved only for the
     webhook URL that was on display when the page was loaded; if the server's
-    address changed in between, the page asks to register the current URL.
+    address changed in between, the page shows the current URL and asks to
+    register that one.
+  - `POST revolut/webhook/secret` takes an optional `webhookUrl`: the URL the
+    client registered at Revolut. It is recorded as the store's webhook URL and
+    refused unless it is this store's URL on an approved address.
+  - With no approved address no webhook URL is shown or reported, instead of
+    one built from the address of the request.
+  - When saving a newly registered Revolut webhook reports a failure, the
+    database is asked what it holds before anything is withdrawn at Revolut: a
+    save that did commit is treated as the success it is, and a save whose
+    outcome cannot be read leaves both subscriptions in place and says so.
   - The settings (API and page) report the URL that was given to the provider
     when the webhook was registered (for a pasted Revolut signing secret: the
     URL on display at that moment), not one rebuilt from the current request.

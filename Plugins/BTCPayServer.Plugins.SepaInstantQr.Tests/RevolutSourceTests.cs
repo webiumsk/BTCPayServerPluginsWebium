@@ -323,10 +323,9 @@ public class RevolutSourceTests
     // Any other request is shown the server's Base URL.
     [InlineData("https://pay.example.org|https://satflux.org", "https", "collector.example.org", "https://pay.example.org")]
     [InlineData("https://pay.example.org|https://satflux.org", "http", "btcpay", "https://pay.example.org")]
-    // With nothing approved the request's own HTTPS origin is shown (display only).
-    [InlineData("", "https", "pay.example.org", "https://pay.example.org")]
+    // With nothing approved no URL is shown: the address of a request approves nothing.
+    [InlineData("", "https", "pay.example.org", null)]
     [InlineData("", "http", "pay.example.org", null)]
-    [InlineData("", "https", "btcpay", null)]
     public void Displayed_webhook_base_follows_the_request_only_within_the_approved_addresses(
         string approved, string scheme, string host, string? expected)
     {
@@ -336,6 +335,23 @@ public class RevolutSourceTests
 
         Assert.Equal(expected, SepaWebhookDestinations.DisplayedBaseUrl(
             approved.Split('|', StringSplitOptions.RemoveEmptyEntries), context.Request));
+    }
+
+    [Theory]
+    // The store's webhook path on an approved address, whichever of them.
+    [InlineData("https://pay.example.org/hooks/tok", "https://pay.example.org/hooks/tok")]
+    [InlineData(" https://satflux.org/hooks/tok ", "https://satflux.org/hooks/tok")]
+    // Another host, another store's token or anything else is refused.
+    [InlineData("https://collector.example.org/hooks/tok", null)]
+    [InlineData("https://satflux.org/hooks/another-token", null)]
+    [InlineData("https://satflux.org/hooks/tok?x=1", null)]
+    [InlineData("http://satflux.org/hooks/tok", null)]
+    [InlineData(null, null)]
+    public void A_stated_webhook_url_is_accepted_only_as_the_store_path_on_an_approved_address(
+        string? stated, string? expected)
+    {
+        Assert.Equal(expected, SepaWebhookDestinations.MatchWebhookUrl(
+            ["https://pay.example.org", "https://satflux.org"], "/hooks/tok", stated));
     }
 
     [Theory]

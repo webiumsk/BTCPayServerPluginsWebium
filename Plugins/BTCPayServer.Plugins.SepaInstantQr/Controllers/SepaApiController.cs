@@ -445,9 +445,7 @@ public class SepaApiController : ControllerBase
             return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
         }
 
-        // The routing token and the signing secret are saved together; if that
-        // save fails nothing local has changed, the previous subscription keeps
-        // working and the new one is withdrawn.
+        // The routing token and the signing secret are saved together.
         try
         {
             _configService.ApplyCredentials(settings, credentials with
@@ -462,17 +460,34 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception)
         {
-            try
+            // A save that reports a failure may still have committed. Ask the
+            // database which generation it holds before touching the provider:
+            // withdrawing a subscription the store has recorded would leave it
+            // with a webhook that never delivers.
+            switch (await IsRevolutWebhookRecordedAsync(storeId, subscription.Id))
             {
-                await _revolutApiClient.DeleteWebhookAsync(credentials, subscription.Id, CancellationToken.None);
-            }
-            catch
-            {
-                // The unsaved subscription points at a token that routes nowhere.
-            }
+                case true:
+                    // Recorded after all - carry on as the success it is.
+                    break;
+                case false:
+                    try
+                    {
+                        await _revolutApiClient.DeleteWebhookAsync(credentials, subscription.Id, CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // The unsaved subscription points at a token that routes nowhere.
+                    }
 
-            return Problem(statusCode: 500,
-                detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                    return Problem(statusCode: 500,
+                        detail: "Revolut accepted the webhook, but it could not be saved. The previous webhook setup is unchanged; try again.");
+                default:
+                    // Neither generation can be confirmed, so nothing is
+                    // withdrawn: an extra subscription only delivers to a
+                    // token that routes nowhere.
+                    return Problem(statusCode: 500,
+                        detail: "Revolut accepted the webhook, but the save could not be confirmed. Read the settings again: if the webhook is not shown as registered, register it again and remove the unused subscription in Revolut Business.");
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(previousWebhookId)
@@ -518,14 +533,32 @@ public class SepaApiController : ControllerBase
             ? credentials.RevolutWebhookToken!
             : SepaConfigService.GenerateWebhookToken();
 
+        // The URL to record is the one registered at Revolut. A client that
+        // states it is taken at its word when it is this store's URL on an
+        // approved address; otherwise it is the URL on display for this token.
+        string? recordedUrl;
+        if (!string.IsNullOrWhiteSpace(request.WebhookUrl))
+        {
+            recordedUrl = SepaWebhookDestinations.MatchWebhookUrl(
+                _webhookDestinations.Approved(),
+                $"/plugins/sepa-instant-qr/webhooks/{RevolutSource.BackendId}/{token}",
+                request.WebhookUrl);
+            if (recordedUrl is null)
+                return Problem(statusCode: 400,
+                    detail: "webhookUrl is not this store's Revolut webhook URL on an approved address of this server. Read revolutWebhookUrl from the settings and register that URL.");
+        }
+        else
+        {
+            recordedUrl = RevolutWebhookReadbackUrl(
+                credentials with { RevolutWebhookToken = token }, DisplayedWebhookBaseUrl());
+        }
+
         _configService.ApplyCredentials(settings, credentials with
         {
             RevolutWebhookId = null,
             RevolutWebhookSigningSecret = secret,
             RevolutWebhookToken = token,
-            // The URL on display for this token is the one the merchant registers.
-            RevolutWebhookUrl = RevolutWebhookReadbackUrl(
-                credentials with { RevolutWebhookToken = token }, DisplayedWebhookBaseUrl()),
+            RevolutWebhookUrl = recordedUrl,
         });
         // Routing token and signing secret go in together or not at all.
         await _configService.SaveSettingsWithWebhookAsync(
@@ -1214,6 +1247,25 @@ public class SepaApiController : ControllerBase
                 ordered.Add(id);
         }
         return ordered.ToArray();
+    }
+
+    /// <summary>
+    /// Whether the store's saved credentials name this Revolut subscription;
+    /// null when the database cannot be read. Called inside the store's write
+    /// gate, so no other writer changes the answer.
+    /// </summary>
+    private async Task<bool?> IsRevolutWebhookRecordedAsync(string storeId, string webhookId)
+    {
+        try
+        {
+            var stored = await _configService.GetSettingsAsync(storeId, CancellationToken.None);
+            return stored is not null
+                   && string.Equals(_configService.GetCredentials(stored).RevolutWebhookId, webhookId, StringComparison.Ordinal);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private const string MissingBaseUrlDetail =

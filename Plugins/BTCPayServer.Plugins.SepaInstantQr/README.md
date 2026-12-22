@@ -230,7 +230,7 @@ never leave the server.
 | DELETE | `/revolut/credentials` | Remove Revolut credentials and webhook (a revolut backend falls back to `manual`) |
 | POST | `/revolut/signing-key/generate` | Generate an Ed25519 signing key pair; returns only `revolutPublicKeyPem` |
 | POST | `/revolut/webhook/register` | Auto-register Revolut Webhook v2 (`TransactionCreated`, `TransactionStateChanged`) for the server's Base URL (see below) |
-| POST | `/revolut/webhook/secret` | Store a manually configured Revolut webhook signing secret |
+| POST | `/revolut/webhook/secret` | Store a manually configured Revolut webhook signing secret: `{ "signingSecret", "webhookUrl"? }` - `webhookUrl` is the URL that was registered at Revolut |
 | DELETE | `/revolut/webhook` | Remove the Revolut webhook (60 s catch-up polling remains available) |
 | POST | `/wise/credentials` | Store Wise API token, environment (`SANDBOX`\|`PROD`), optional `profileId` and optional RSA-2048 SCA private key |
 | DELETE | `/wise/credentials` | Remove Wise credentials, SCA key and webhook (a wise backend falls back to `manual`) |
@@ -259,7 +259,11 @@ the Base URL is used. Any other address is refused with 400, and so is a
 registration when nothing is approved - the address a request arrived at does
 not count, because the caller chooses it. Only the form of an address is
 checked (HTTPS, no local name, no private IP literal); that it really leads to
-this server from the internet is for the operator to verify.
+this server from the internet is for the operator to verify. With nothing
+approved no webhook URL is reported at all, so nobody is told to register one
+by hand either. A client that registers the URL at Revolut itself passes it as
+`webhookUrl` with the signing secret; it is accepted only as this store's
+webhook URL on an approved address.
 `revolutWebhookUrl` / `wiseWebhookUrl` in the settings report the URL that was
 given to the provider at registration, also when the Base URL or the address of
 the current request has changed since.
