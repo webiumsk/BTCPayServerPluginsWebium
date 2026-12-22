@@ -301,7 +301,11 @@ account details to tell them apart, the business profile is used unless a
 Profile ID is set. `POST /test` names the request Wise refused; whether Wise
 serves balance statements to a given token is only known from a passing test.
 A webhook registration Wise or Revolut refuses answers `502` with the reason
-(status, kind of request, the bank's error code) and writes the same line to
+(status, kind of request, the bank's error code) in `detail`, and as members
+of the problem: `code` (`sepa-bank-unauthorized` for a `401`/`403` of the bank,
+`sepa-bank-refused` for another error status, `sepa-bank-unavailable` when no
+usable answer came back), `bank`, `bankStatus` and `bankErrorCode` (the last
+two only when the bank gave them). It writes the same reason to
 the BTCPay log - look there when a panel in front of the API shows only a
 server error: `docker logs <btcpay container> 2>&1 | grep "SEPA Instant QR:"`.
 Polling carries on without a webhook.

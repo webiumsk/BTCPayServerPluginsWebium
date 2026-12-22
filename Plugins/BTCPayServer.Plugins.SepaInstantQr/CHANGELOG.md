@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0.4 - unreleased
+
+- A refused webhook registration can be told apart by a caller:
+  - The `502` of a failed Wise or Revolut webhook registration (and of the
+    Wise profile lookup ahead of it) carries, next to `detail`, the members
+    `code`, `bank`, and - when the bank answered - `bankStatus` and
+    `bankErrorCode`. `code` is `sepa-bank-unauthorized` (the bank answered
+    `401` or `403`), `sepa-bank-refused` (any other error status) or
+    `sepa-bank-unavailable` (no usable answer). A panel that does not show
+    the text of a `5xx` can say what happened from these.
+  - When Wise refuses the token for the registration, `detail` adds that a
+    full access token is needed and that polling carries on.
+
 ## 0.9.0.3 - unreleased
 
 - A refused webhook registration says why:

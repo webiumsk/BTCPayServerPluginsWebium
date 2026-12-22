@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
@@ -92,6 +93,46 @@ public class SepaApiController : ControllerBase
     // to go by, so what the bank answered is written to the server log too.
     // The message carries a status, the kind of request and the bank's error
     // code - no address, token or response text.
+    // What a caller is told about a request the bank did not carry out, as
+    // the `code` of the problem: a caller that cannot show the text of a 502
+    // can still say which of the three it was.
+    internal const string BankUnauthorizedCode = "sepa-bank-unauthorized";
+    internal const string BankRefusedCode = "sepa-bank-refused";
+    internal const string BankUnavailableCode = "sepa-bank-unavailable";
+
+    private const string WiseWebhookTokenHint =
+        " Wise does not let this API token manage webhooks - a full access token is needed for that."
+        + " Payments are still confirmed by polling.";
+
+    // 401 and 403 are the bank refusing the credentials for this request; any
+    // other status is the bank refusing the request itself; no status at all
+    // means no usable answer came back (network, timeout, malformed reply).
+    internal static string BankFailureCode(Exception ex)
+        => (ex as HttpRequestException)?.StatusCode switch
+        {
+            System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => BankUnauthorizedCode,
+            null => BankUnavailableCode,
+            _ => BankRefusedCode,
+        };
+
+    // The 502 of a bank that did not carry a request out. Next to the text it
+    // names the bank, the kind of failure, and - when the bank answered - its
+    // status and short error code, each as a member of its own.
+    private ObjectResult BankProblem(string bank, Exception ex, string detail)
+    {
+        var extensions = new Dictionary<string, object?>
+        {
+            ["code"] = BankFailureCode(ex),
+            ["bank"] = bank,
+        };
+        if ((ex as HttpRequestException)?.StatusCode is { } status)
+            extensions["bankStatus"] = (int)status;
+        if (ex is WiseApiException { ErrorCode: { } errorCode })
+            extensions["bankErrorCode"] = errorCode;
+
+        return Problem(statusCode: 502, detail: detail, extensions: extensions);
+    }
+
     private void LogBankRefusal(string what, string storeId, Exception ex)
         => _logger?.LogWarning(
             "SEPA Instant QR: {What} failed for store {StoreId}: {Reason} ({ExceptionType})",
@@ -457,7 +498,7 @@ public class SepaApiController : ControllerBase
         {
             LogBankRefusal("Revolut webhook registration", storeId, ex);
             await TryWithdrawUnrecordedRevolutWebhookAsync(ex, credentials, webhookUrl);
-            return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
+            return BankProblem(RevolutSource.BackendId, ex, $"Revolut webhook registration failed: {ex.Message}");
         }
 
         // The routing token and the signing secret are saved together.
@@ -840,7 +881,7 @@ public class SepaApiController : ControllerBase
         catch (Exception ex)
         {
             LogBankRefusal("Wise profile lookup for a webhook registration", storeId, ex);
-            return Problem(statusCode: 502, detail: $"Could not resolve Wise profile: {ex.Message}");
+            return BankProblem(WiseSource.BackendId, ex, $"Could not resolve Wise profile: {ex.Message}");
         }
 
         if (profileContext is null)
@@ -895,7 +936,10 @@ public class SepaApiController : ControllerBase
             LogBankRefusal("Wise webhook registration", storeId, ex);
             await TryWithdrawUnrecordedWiseWebhookAsync(ex, credentials, profileContext.ProfileId, webhookUrl);
             await RestorePreviousRegistrationAsync();
-            return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
+            return BankProblem(
+                WiseSource.BackendId, ex,
+                $"Wise webhook registration failed: {ex.Message}"
+                + (BankFailureCode(ex) == BankUnauthorizedCode ? WiseWebhookTokenHint : ""));
         }
 
         // Record the subscription ID on the route and in the credentials

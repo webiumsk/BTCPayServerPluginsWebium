@@ -596,9 +596,17 @@ public class WiseIsolationTests : IAsyncLifetime
         var refused = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
 
         Assert.Equal(502, refused.StatusCode);
-        var detail = Assert.IsType<ProblemDetails>(refused.Value).Detail;
+        var problem = Assert.IsType<ProblemDetails>(refused.Value);
         Assert.Equal(
-            "Wise webhook registration failed: Wise API returned 401 for webhook subscriptions (invalid_token).", detail);
+            "Wise webhook registration failed: Wise API returned 401 for webhook subscriptions (invalid_token)."
+            + " Wise does not let this API token manage webhooks - a full access token is needed for that."
+            + " Payments are still confirmed by polling.",
+            problem.Detail);
+        // The same, as members a caller can act on without reading the text.
+        Assert.Equal("sepa-bank-unauthorized", problem.Extensions["code"]);
+        Assert.Equal("wise", problem.Extensions["bank"]);
+        Assert.Equal(401, problem.Extensions["bankStatus"]);
+        Assert.Equal("invalid_token", problem.Extensions["bankErrorCode"]);
 
         var (level, line) = Assert.Single(log.Lines);
         Assert.Equal(LogLevel.Warning, level);
@@ -609,6 +617,77 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.DoesNotContain(apiToken, line);
         Assert.DoesNotContain(webhookUrl!, line);
         Assert.DoesNotContain("/webhooks/wise/", line);
+    }
+
+    [Theory]
+    [InlineData(403, "sepa-bank-unauthorized", 403)]
+    [InlineData(422, "sepa-bank-refused", 422)]
+    [InlineData(500, "sepa-bank-refused", 500)]
+    // No answer at all.
+    [InlineData(0, "sepa-bank-unavailable", null)]
+    public async Task A_failed_webhook_registration_is_classified_for_the_caller(
+        int wiseStatus, string expectedCode, int? expectedBankStatus)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var storeId = "wise-webhook-classified-" + wiseStatus;
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Classified",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-classified-" + wiseStatus,
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Classified"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+                return wiseStatus == 0
+                    ? throw new HttpRequestException("Connection refused")
+                    : new HttpResponseMessage((HttpStatusCode)wiseStatus);
+            if (req.Method == HttpMethod.Get && path.EndsWith("/subscriptions"))
+                return JsonOk("[]");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var failed = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+
+        Assert.Equal(502, failed.StatusCode);
+        var problem = Assert.IsType<ProblemDetails>(failed.Value);
+        Assert.Equal(expectedCode, problem.Extensions["code"]);
+        Assert.Equal("wise", problem.Extensions["bank"]);
+        if (expectedBankStatus is { } bankStatus)
+            Assert.Equal(bankStatus, problem.Extensions["bankStatus"]);
+        else
+            Assert.False(problem.Extensions.ContainsKey("bankStatus"));
+        Assert.False(problem.Extensions.ContainsKey("bankErrorCode"));
+        // The hint about the token belongs to a refused token only.
+        Assert.Equal(
+            expectedCode == "sepa-bank-unauthorized",
+            problem.Detail!.Contains("full access token", StringComparison.Ordinal));
     }
 
     [Theory]
