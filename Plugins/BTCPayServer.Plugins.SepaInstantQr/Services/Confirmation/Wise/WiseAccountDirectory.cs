@@ -26,7 +26,7 @@ public sealed record WiseProfileContext(
 /// Resolves and briefly caches the authenticated Wise profile, its STANDARD
 /// balances, and its live bank account details (IBANs) from Wise's API.
 /// Never infers receiving IBANs from store configuration. A token Wise does
-/// not let read account details (personal tokens of EEA/UK accounts) still
+/// not let read account details (seen with a live personal token) still
 /// resolves: the profile is then picked without them and the receiving IBAN
 /// has to come from the balance statement.
 /// </summary>

@@ -3,9 +3,10 @@
 ## 0.9.0.1 - unreleased
 
 - Wise with a token that may not read account details:
-  - Seen on a live EEA account: Wise answers `403` (no SCA challenge) on
-    `GET /v1/profiles/{id}/account-details` for a personal API token, while
-    profiles and balances are served. This used to fail the whole backend with
+  - Seen on a live account (the personal and the business profile of one
+    personal API token): Wise answers `403` (no SCA challenge) on
+    `GET /v1/profiles/{id}/account-details`, while profiles and balances are
+    served. This used to fail the whole backend with
     "Wise denied access (403 Forbidden)". The profile is now picked without
     account details - the configured Profile ID, else the business profile
     first - and the receiving IBAN is verified from the balance statement alone.
@@ -20,8 +21,11 @@
     the SCA key for all of them. When Wise names no receiving IBAN at all, the
     test says so and lists the property names (no values) of the statement's
     `bankDetails`, so a shape this version does not read can be reported.
-  - Still open for such a token: whether Wise serves the balance statement
-    after the SCA signature. A passing test remains the check.
+  - Confirmed on that account with this version: the business profile's
+    balance statement is served after the SCA signature and names the
+    receiving IBAN, so "Test confirmation backend" passes. Which region an
+    account has to be based in for Wise to serve statements to a personal
+    token is not established by this; a passing test remains the check.
 - Webhook addresses without a separate setting:
   - The host names the server's reverse proxy serves it under are approved
     webhook addresses as well. They are read from the `VIRTUAL_HOST` variable

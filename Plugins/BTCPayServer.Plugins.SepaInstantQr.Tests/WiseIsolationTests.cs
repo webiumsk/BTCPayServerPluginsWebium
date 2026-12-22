@@ -1332,7 +1332,7 @@ public class WiseIsolationTests : IAsyncLifetime
             Assert.Contains(StoreBIban, result.Message);
     }
 
-    // A personal token of an EEA account: Wise answers 403 on account details
+    // Seen with a live personal token: Wise answers 403 on account details
     // (no SCA challenge) while profiles, balances and statements are served.
     private static WiseSource RefusedAccountDetailsSource(
         SepaConfigService configService,
