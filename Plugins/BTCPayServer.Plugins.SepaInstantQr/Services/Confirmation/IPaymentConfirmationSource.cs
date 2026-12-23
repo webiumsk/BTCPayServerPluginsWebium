@@ -72,6 +72,14 @@ public interface IPaymentConfirmationSource
     /// </summary>
     Task<string?> AcquireReferenceAsync(SepaStoreSettings settings, CancellationToken cancellationToken)
         => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// True when the bank behind this backend reports only the remittance text
+    /// of an incoming transfer and not its end-to-end id. A QR format that
+    /// carries the reference as the end-to-end id then has to repeat it in the
+    /// message, or the credit arrives with nothing to match it by.
+    /// </summary>
+    bool MatchesByRemittanceText => false;
 }
 
 /// <summary>

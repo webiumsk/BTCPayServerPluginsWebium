@@ -32,6 +32,30 @@ public sealed class WiseScaRequiredException : Exception
 }
 
 /// <summary>
+/// A Wise API call that came back with an error status. Names the kind of
+/// request Wise refused, so a message can tell a refused balance read from a
+/// refused statement instead of blaming the token for both.
+/// </summary>
+public sealed class WiseApiException : HttpRequestException
+{
+    public WiseApiException(HttpStatusCode statusCode, string operation, string? errorCode = null)
+        : base(
+            errorCode is null
+                ? $"Wise API returned {(int)statusCode} for {operation}."
+                : $"Wise API returned {(int)statusCode} for {operation} ({errorCode}).",
+            null, statusCode)
+    {
+        Operation = operation;
+        ErrorCode = errorCode;
+    }
+
+    public string Operation { get; }
+
+    /// <summary>The short code Wise gave with the refusal, when it gave one.</summary>
+    public string? ErrorCode { get; }
+}
+
+/// <summary>
 /// Thin HTTP client for the Wise Business / Platform API (Bearer API token
 /// authentication + automatic RSA-SHA256 SCA challenge-response on balance
 /// statements). Supports both PROD and SANDBOX hosts.
@@ -40,6 +64,13 @@ public partial class WiseApiClient
 {
     public const string ProdBaseUrl = "https://api.wise.com";
     public const string SandboxBaseUrl = "https://api.wise-sandbox.com";
+
+    // What a failed request was reading, as it appears in a message to the merchant.
+    public const string ProfilesOperation = "profiles";
+    public const string BalancesOperation = "balances";
+    public const string AccountDetailsOperation = "account details";
+    public const string StatementsOperation = "balance statements";
+    public const string SubscriptionsOperation = "webhook subscriptions";
 
     [GeneratedRegex("^[A-Za-z0-9_-]{1,128}$")]
     private static partial Regex SafeIdPattern();
@@ -76,11 +107,11 @@ public partial class WiseApiClient
         JsonDocument doc;
         try
         {
-            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v2/profiles", null, allowScaRetry: false, cancellationToken);
+            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v2/profiles", null, ProfilesOperation, allowScaRetry: false, cancellationToken);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
-            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v1/profiles", null, allowScaRetry: false, cancellationToken);
+            doc = await SendJsonAsync(credentials, HttpMethod.Get, "/v1/profiles", null, ProfilesOperation, allowScaRetry: false, cancellationToken);
         }
 
         using (doc)
@@ -115,7 +146,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v4/profiles/{safeProfileId}/balances?types=STANDARD",
-            null, allowScaRetry: false, cancellationToken);
+            null, BalancesOperation, allowScaRetry: false, cancellationToken);
 
         var balances = new List<WiseBalanceInfo>();
         if (doc.RootElement.ValueKind != JsonValueKind.Array)
@@ -145,7 +176,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v1/profiles/{safeProfileId}/account-details",
-            null, allowScaRetry: false, cancellationToken);
+            null, AccountDetailsOperation, allowScaRetry: false, cancellationToken);
 
         return ParseAccountDetails(doc.RootElement);
     }
@@ -197,7 +228,7 @@ public partial class WiseApiClient
         var end = Uri.EscapeDataString(intervalEndUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
         var path = $"/v1/profiles/{safeProfileId}/balance-statements/{safeBalanceId}/statement.json?currency={cleanCurrency}&intervalStart={start}&intervalEnd={end}&type=COMPACT";
 
-        return SendJsonAsync(credentials, HttpMethod.Get, path, null, allowScaRetry: true, cancellationToken);
+        return SendJsonAsync(credentials, HttpMethod.Get, path, null, StatementsOperation, allowScaRetry: true, cancellationToken);
     }
 
     public async Task<WiseWebhookSubscription> CreateWebhookSubscriptionAsync(
@@ -220,7 +251,7 @@ public partial class WiseApiClient
 
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Post, $"/v3/profiles/{safeProfileId}/subscriptions",
-            payload, allowScaRetry: false, cancellationToken);
+            payload, SubscriptionsOperation, allowScaRetry: false, cancellationToken);
 
         var id = GetString(doc.RootElement, "id");
         if (string.IsNullOrWhiteSpace(id))
@@ -239,7 +270,7 @@ public partial class WiseApiClient
         var safeProfileId = ValidatePositiveId(profileId, nameof(profileId));
         using var doc = await SendJsonAsync(
             credentials, HttpMethod.Get, $"/v3/profiles/{safeProfileId}/subscriptions",
-            null, allowScaRetry: false, cancellationToken);
+            null, SubscriptionsOperation, allowScaRetry: false, cancellationToken);
 
         var ids = new List<string>();
         if (doc.RootElement.ValueKind != JsonValueKind.Array)
@@ -276,7 +307,9 @@ public partial class WiseApiClient
         if (response.StatusCode == HttpStatusCode.NotFound)
             return;
         if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"Wise API returned {(int)response.StatusCode}.", null, response.StatusCode);
+            throw new WiseApiException(
+                response.StatusCode, SubscriptionsOperation,
+                ExtractErrorCode(await response.Content.ReadAsStringAsync(cancellationToken)));
     }
 
     private async Task<JsonDocument> SendJsonAsync(
@@ -284,6 +317,7 @@ public partial class WiseApiClient
         HttpMethod method,
         string pathAndQuery,
         string? bodyJson,
+        string operation,
         bool allowScaRetry,
         CancellationToken cancellationToken)
     {
@@ -307,25 +341,64 @@ public partial class WiseApiClient
                     "Wise rejected the SCA RSA signature (403). Verify that the current SEPA SCA public key is uploaded in Wise -> Settings -> API tokens -> Manage public keys.");
             }
 
-            return await ReadJsonOrThrowAsync(retryResponse, cancellationToken);
+            return await ReadJsonOrThrowAsync(retryResponse, operation, cancellationToken);
         }
 
-        return await ReadJsonOrThrowAsync(response, cancellationToken);
+        return await ReadJsonOrThrowAsync(response, operation, cancellationToken);
     }
 
     private static async Task<JsonDocument> ReadJsonOrThrowAsync(
-        HttpResponseMessage response, CancellationToken cancellationToken)
+        HttpResponseMessage response, string operation, CancellationToken cancellationToken)
     {
         var raw = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
-        {
-            throw new HttpRequestException(
-                $"Wise API returned {(int)response.StatusCode}.",
-                null,
-                response.StatusCode);
-        }
+            throw new WiseApiException(response.StatusCode, operation, ExtractErrorCode(raw));
 
         return JsonDocument.Parse(raw);
+    }
+
+    // Words joined by "_", "." or "-", and no digit: an API token, a webhook
+    // token or an id of any kind has digits in it and is not taken for a code.
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z_.\-]{0,39}$")]
+    private static partial Regex ErrorCodePattern();
+
+    /// <summary>
+    /// The short code of a Wise error body (<c>errors[].code</c>, <c>code</c>
+    /// or <c>error</c>), for the message and the log. Only a value shaped like
+    /// a code is taken: the free text next to it can repeat the request, the
+    /// webhook address with its token included, or the API token itself - and
+    /// a code that is no word (it carries digits) is left out as well, so
+    /// that no identifier can pass for one.
+    /// </summary>
+    internal static string? ExtractErrorCode(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            // The first value shaped like a code wins: one that is not is
+            // passed over, it does not hide a usable code further on.
+            if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var error in errors.EnumerateArray())
+                {
+                    if (error.ValueKind == JsonValueKind.Object && AsErrorCode(GetString(error, "code")) is { } listed)
+                        return listed;
+                }
+            }
+
+            return AsErrorCode(GetString(root, "code")) ?? AsErrorCode(GetString(root, "error"));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private async Task<HttpResponseMessage> SendRawAsync(
@@ -429,6 +502,9 @@ public partial class WiseApiClient
             }
         }
     }
+
+    private static string? AsErrorCode(string? value)
+        => value is not null && ErrorCodePattern().IsMatch(value) ? value : null;
 
     private static string? GetString(JsonElement element, string property)
         => element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String

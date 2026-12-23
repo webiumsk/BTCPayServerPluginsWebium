@@ -250,12 +250,17 @@ backend. Validation errors come back as RFC 7807 problem responses.
 
 Webhook destination: `/revolut/webhook/register` and `/wise/webhook/register`
 subscribe an address of this server that its operator approved, and nothing
-else. Approved are the Base URL set in Server Settings > Branding and the
-aliases listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
+else. Approved are the Base URL set in Server Settings > Branding, the host
+names the operator's reverse proxy serves this server under, and the aliases
+listed in the `SEPA_WEBHOOK_BASE_URLS` setting (environment variable
 `BTCPAY_SEPA_WEBHOOK_BASE_URLS`, comma- or semicolon-separated, e.g.
 `https://shop.example.org;https://pay.example.net`; restart BTCPay after
-changing it). The optional `publicBaseUrl` field picks one of them; without it
-the Base URL is used. Any other address is refused with 400, and so is a
+changing it). The proxy's host names are read from the `VIRTUAL_HOST`
+variable of the BTCPay process, which a btcpayserver-docker deployment fills
+from `BTCPAY_HOST` and `BTCPAY_ADDITIONAL_HOSTS` - an alias set up there needs
+no further setting. Only plain DNS names count (no wildcard or pattern); they
+are taken as HTTPS under the server's root path. The optional `publicBaseUrl`
+field picks one of the approved addresses; without it the Base URL is used. Any other address is refused with 400, and so is a
 registration when nothing is approved - the address a request arrived at does
 not count, because the caller chooses it. Only the form of an address is
 checked (HTTPS, no local name, no private IP literal); that it really leads to
@@ -279,6 +284,47 @@ settings as its writer read them: the write that lost is refused with 409
 (an error message on the settings page) instead of overwriting or withdrawing
 what the other one set up. That includes two first saves of a store that race
 for creating its settings.
+
+Payment reference and the bank: Wise and Revolut report the remittance text of
+an incoming transfer, not its end-to-end id. The EU code (EPC) sends the
+reference as that text. The Slovak codes (PayMe, PAY by square) send it as the
+end-to-end id, so for a store confirmed by Wise or Revolut the reference also
+leads their message, in front of the store's own message. The reference is
+found inside the text whatever surrounds it and in either letter case; a text
+naming two references goes to manual review.
+
+Wise access: the backend needs profiles, balances and balance statements of
+the token's profile. Account details are optional - Wise can refuse them (`403`,
+seen with a live personal token), and the receiving IBAN is then verified
+from the balance statement alone. With several profiles on one token and no
+account details to tell them apart, the business profile is used unless a
+Profile ID is set. `POST /test` names the request Wise refused; whether Wise
+serves balance statements to a given token is only known from a passing test.
+A webhook registration Wise or Revolut refuses answers `502` with the reason
+(status, kind of request, the bank's error code) in `detail`, and as members
+of the problem: `code` (`sepa-bank-unauthorized` for a `401`/`403` of the bank,
+`sepa-bank-refused` for another error status, `sepa-bank-unavailable` when no
+usable answer came back), `bank`, `bankStatus` and `bankErrorCode` (the last
+two only when the bank gave them). It writes the same reason to
+the BTCPay log - look there when a panel in front of the API shows only a
+server error: `docker logs <btcpay container> 2>&1 | grep "SEPA Instant QR:"`.
+Polling carries on without a webhook.
+
+Wise token and webhooks: reading (profiles, balances, statements) works with a
+read-only API token, registering the webhook does not. Seen live: with the
+first token Wise answered `403` (`unauthorized`) to the webhook registration
+while the backend test passed; with a full access token of the same account
+the registration went through. A store that keeps a read-only token is
+confirmed by polling alone. A webhook delivery does not replace the reading:
+it only makes the server read the statement right away instead of at the next
+minute.
+
+A full access token can do more than read - the Wise API lets it create
+recipients and transfers in the account (whether money can actually leave
+depends on Wise's rules for the account). It is stored encrypted and never
+displayed again, but it is a key to the account; where confirmation within a
+minute is enough, a read-only token is the safer choice. The settings page
+says so above the token field.
 
 ## Development
 

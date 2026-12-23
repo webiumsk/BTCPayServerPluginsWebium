@@ -196,6 +196,33 @@
 
             <fieldset class="border rounded p-3 my-3 @(selectedBackend == "wise" ? "" : "d-none")" data-sepa-backend="wise">
                 <legend class="fs-6">Wise - API token, SCA &amp; webhooks</legend>
+                <div class="alert alert-warning" role="note" id="sepa-wise-token-notice">
+                    <h6 class="alert-heading">Which Wise API token to use</h6>
+                    <p class="mb-2">
+                        <strong>Read-only token:</strong> enough to confirm payments. The server reads
+                        the Wise balance statement about once a minute and settles a payment when its
+                        reference, amount and receiving IBAN match.
+                    </p>
+                    <p class="mb-2">
+                        <strong>Full access token:</strong> needed only for the real-time webhook.
+                        Wise then notifies the server the moment a payment arrives, and the server
+                        reads the statement right away instead of waiting for the next minute. Wise
+                        refuses to register the webhook for a read-only token.
+                    </p>
+                    <p class="mb-2">
+                        The webhook is registered through the API, not on this page:
+                        <code>POST /api/v1/stores/@Model.StoreId/plugins/sepa-instant-qr/wise/webhook/register</code>,
+                        called with a BTCPay API key that may modify the settings of this store
+                        (<code>btcpay.store.canmodifystoresettings</code>).
+                    </p>
+                    <p class="mb-0">
+                        <strong>Warning:</strong> a full access token can do more than read - the Wise
+                        API lets it create recipients and transfers in the account (whether money can
+                        actually leave depends on Wise's rules for the account). It is stored encrypted
+                        on this server and never displayed again, but treat it as a key to the account.
+                        If confirmation within a minute is enough, stay with a read-only token.
+                    </p>
+                </div>
                 @if (Model.Settings.WiseApiTokenSet)
                 {
                     <p class="text-success mb-2">

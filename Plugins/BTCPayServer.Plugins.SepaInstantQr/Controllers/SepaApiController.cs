@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
@@ -25,6 +26,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.SepaInstantQr.Controllers;
 
@@ -50,6 +52,7 @@ public class SepaApiController : ControllerBase
     private readonly NopPublicClient _nopPublicClient;
     private readonly RevolutApiClient _revolutApiClient;
     private readonly WiseApiClient _wiseApiClient;
+    private readonly ILogger<SepaApiController>? _logger;
     private readonly WiseAccountDirectory _wiseAccountDirectory;
     private readonly SepaWebhookDestinations _webhookDestinations;
     private readonly Dictionary<string, IPaymentConfirmationSource> _confirmationSources;
@@ -67,8 +70,10 @@ public class SepaApiController : ControllerBase
         WiseAccountDirectory wiseAccountDirectory,
         IEnumerable<IPaymentConfirmationSource> confirmationSources,
         ISettingsAccessor<ServerSettings> serverSettings,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        ILogger<SepaApiController>? logger = null)
     {
+        _logger = logger;
         _webhookDestinations = new SepaWebhookDestinations(serverSettings, configuration);
         _storeRepository = storeRepository;
         _configService = configService;
@@ -82,6 +87,56 @@ public class SepaApiController : ControllerBase
         _wiseAccountDirectory = wiseAccountDirectory;
         _confirmationSources = confirmationSources.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
     }
+
+    // A caller that hides the detail of a 502 (a panel in front of this API
+    // shows "server error" for all of them) leaves the operator with nothing
+    // to go by, so what the bank answered is written to the server log too.
+    // The message carries a status, the kind of request and the bank's error
+    // code - no address, token or response text.
+    // What a caller is told about a request the bank did not carry out, as
+    // the `code` of the problem: a caller that cannot show the text of a 502
+    // can still say which of the three it was.
+    internal const string BankUnauthorizedCode = "sepa-bank-unauthorized";
+    internal const string BankRefusedCode = "sepa-bank-refused";
+    internal const string BankUnavailableCode = "sepa-bank-unavailable";
+
+    private const string WiseWebhookTokenHint =
+        " Wise does not let this API token manage webhooks - a full access token is needed for that."
+        + " Payments are still confirmed by polling.";
+
+    // 401 and 403 are the bank refusing the credentials for this request; any
+    // other status is the bank refusing the request itself; no status at all
+    // means no usable answer came back (network, timeout, malformed reply).
+    internal static string BankFailureCode(Exception ex)
+        => (ex as HttpRequestException)?.StatusCode switch
+        {
+            System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden => BankUnauthorizedCode,
+            null => BankUnavailableCode,
+            _ => BankRefusedCode,
+        };
+
+    // The 502 of a bank that did not carry a request out. Next to the text it
+    // names the bank, the kind of failure, and - when the bank answered - its
+    // status and short error code, each as a member of its own.
+    private ObjectResult BankProblem(string bank, Exception ex, string detail)
+    {
+        var extensions = new Dictionary<string, object?>
+        {
+            ["code"] = BankFailureCode(ex),
+            ["bank"] = bank,
+        };
+        if ((ex as HttpRequestException)?.StatusCode is { } status)
+            extensions["bankStatus"] = (int)status;
+        if (ex is WiseApiException { ErrorCode: { } errorCode })
+            extensions["bankErrorCode"] = errorCode;
+
+        return Problem(statusCode: 502, detail: detail, extensions: extensions);
+    }
+
+    private void LogBankRefusal(string what, string storeId, Exception ex)
+        => _logger?.LogWarning(
+            "SEPA Instant QR: {What} failed for store {StoreId}: {Reason} ({ExceptionType})",
+            what, storeId, ex.Message, ex.GetType().Name);
 
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings(string storeId, CancellationToken cancellationToken)
@@ -441,8 +496,9 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
+            LogBankRefusal("Revolut webhook registration", storeId, ex);
             await TryWithdrawUnrecordedRevolutWebhookAsync(ex, credentials, webhookUrl);
-            return Problem(statusCode: 502, detail: $"Revolut webhook registration failed: {ex.Message}");
+            return BankProblem(RevolutSource.BackendId, ex, $"Revolut webhook registration failed: {ex.Message}");
         }
 
         // The routing token and the signing secret are saved together.
@@ -824,7 +880,8 @@ public class SepaApiController : ControllerBase
         }
         catch (Exception ex)
         {
-            return Problem(statusCode: 502, detail: $"Could not resolve Wise profile: {ex.Message}");
+            LogBankRefusal("Wise profile lookup for a webhook registration", storeId, ex);
+            return BankProblem(WiseSource.BackendId, ex, $"Could not resolve Wise profile: {ex.Message}");
         }
 
         if (profileContext is null)
@@ -874,9 +931,15 @@ public class SepaApiController : ControllerBase
             // The lookup first: it never throws, while putting the previous
             // registration back is refused when another writer has changed
             // the settings in the meantime.
+            // Logged first: putting the previous registration back can fail
+            // in its own right, and the bank's answer must not be lost with it.
+            LogBankRefusal("Wise webhook registration", storeId, ex);
             await TryWithdrawUnrecordedWiseWebhookAsync(ex, credentials, profileContext.ProfileId, webhookUrl);
             await RestorePreviousRegistrationAsync();
-            return Problem(statusCode: 502, detail: $"Wise webhook registration failed: {ex.Message}");
+            return BankProblem(
+                WiseSource.BackendId, ex,
+                $"Wise webhook registration failed: {ex.Message}"
+                + (BankFailureCode(ex) == BankUnauthorizedCode ? WiseWebhookTokenHint : ""));
         }
 
         // Record the subscription ID on the route and in the credentials
@@ -1429,7 +1492,7 @@ public class SepaApiController : ControllerBase
         "No public HTTPS address of this server is approved for webhooks. Set the Base URL in Server Settings > Branding.";
 
     private const string ForeignBaseUrlDetail =
-        "publicBaseUrl is not an approved address of this server. A webhook is registered only for the Base URL set in Server Settings > Branding or for an alias the server operator listed in SEPA_WEBHOOK_BASE_URLS (environment variable BTCPAY_SEPA_WEBHOOK_BASE_URLS).";
+        "publicBaseUrl is not an approved address of this server. A webhook is registered only for the Base URL set in Server Settings > Branding, for a host name the server's reverse proxy serves it under (VIRTUAL_HOST - in btcpayserver-docker BTCPAY_HOST and BTCPAY_ADDITIONAL_HOSTS), or for an alias the server operator listed in SEPA_WEBHOOK_BASE_URLS (environment variable BTCPAY_SEPA_WEBHOOK_BASE_URLS).";
 
     private string? DisplayedWebhookBaseUrl() => _webhookDestinations.Displayed(Request);
 

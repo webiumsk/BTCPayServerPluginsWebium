@@ -20,6 +20,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -530,6 +531,200 @@ public class WiseIsolationTests : IAsyncLifetime
 
         var probeResult = await webhookController.Receive(RevolutSource.BackendId, "revolut-token-1234567890", CancellationToken.None);
         Assert.IsType<NotFoundResult>(probeResult);
+    }
+
+    [Fact]
+    public async Task A_refused_webhook_registration_says_what_Wise_answered_and_logs_it()
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        const string storeId = "wise-webhook-refused";
+        const string apiToken = "wise-token-refused-webhook-12345";
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Refused",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = apiToken,
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        string? webhookUrl = null;
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Refused"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+            {
+                var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using var sent = System.Text.Json.JsonDocument.Parse(body);
+                webhookUrl = sent.RootElement.GetProperty("delivery").GetProperty("url").GetString();
+                // The text beside the code repeats what was sent, as error bodies do.
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent(
+                        "{\"error\":\"invalid_token\",\"error_description\":\"Invalid access token: " + apiToken + " for " + webhookUrl + "\"}",
+                        Encoding.UTF8, "application/json"),
+                };
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/subscriptions"))
+                return JsonOk("[]");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var log = new RecordingLogger<SepaApiController>();
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases(), log);
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var refused = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+
+        Assert.Equal(502, refused.StatusCode);
+        var problem = Assert.IsType<ProblemDetails>(refused.Value);
+        Assert.Equal(
+            "Wise webhook registration failed: Wise API returned 401 for webhook subscriptions (invalid_token)."
+            + " Wise does not let this API token manage webhooks - a full access token is needed for that."
+            + " Payments are still confirmed by polling.",
+            problem.Detail);
+        // The same, as members a caller can act on without reading the text.
+        Assert.Equal("sepa-bank-unauthorized", problem.Extensions["code"]);
+        Assert.Equal("wise", problem.Extensions["bank"]);
+        Assert.Equal(401, problem.Extensions["bankStatus"]);
+        Assert.Equal("invalid_token", problem.Extensions["bankErrorCode"]);
+
+        var (level, line) = Assert.Single(log.Lines);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Contains("Wise webhook registration failed for store " + storeId, line);
+        Assert.Contains("Wise API returned 401 for webhook subscriptions (invalid_token).", line);
+        // Neither the API token nor the address with the webhook token gets out.
+        Assert.NotNull(webhookUrl);
+        Assert.DoesNotContain(apiToken, line);
+        Assert.DoesNotContain(webhookUrl!, line);
+        Assert.DoesNotContain("/webhooks/wise/", line);
+    }
+
+    [Theory]
+    [InlineData(403, "sepa-bank-unauthorized", 403)]
+    [InlineData(422, "sepa-bank-refused", 422)]
+    [InlineData(500, "sepa-bank-refused", 500)]
+    // No answer at all.
+    [InlineData(0, "sepa-bank-unavailable", null)]
+    public async Task A_failed_webhook_registration_is_classified_for_the_caller(
+        int wiseStatus, string expectedCode, int? expectedBankStatus)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var storeId = "wise-webhook-classified-" + wiseStatus;
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Wise Classified",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-classified-" + wiseStatus,
+            WiseProfileId = 777,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":777,"type":"BUSINESS","fullName":"Wise Classified"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[{\"currency\":\"EUR\",\"balanceId\":111,\"internationalDetails\":{\"iban\":\"" + StoreAIban + "\"}}]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":111,"currency":"EUR","type":"STANDARD"}]""");
+            if (req.Method == HttpMethod.Post && path.EndsWith("/subscriptions"))
+                return wiseStatus == 0
+                    ? throw new HttpRequestException("Connection refused")
+                    : new HttpResponseMessage((HttpStatusCode)wiseStatus);
+            if (req.Method == HttpMethod.Get && path.EndsWith("/subscriptions"))
+                return JsonOk("[]");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        var controller = new SepaApiController(
+            null!, configService, new SepaCertificateService(configService), _database.Factory,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            null!, null!, null!, apiClient, new WiseAccountDirectory(apiClient), [new ManualConfirmSource()],
+            new FixedServerSettings("https://satflux.org"), ServerConfiguration.WithWebhookAliases());
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var failed = Assert.IsType<ObjectResult>(await controller.RegisterWiseWebhook(storeId, null, CancellationToken.None));
+
+        Assert.Equal(502, failed.StatusCode);
+        var problem = Assert.IsType<ProblemDetails>(failed.Value);
+        Assert.Equal(expectedCode, problem.Extensions["code"]);
+        Assert.Equal("wise", problem.Extensions["bank"]);
+        if (expectedBankStatus is { } bankStatus)
+            Assert.Equal(bankStatus, problem.Extensions["bankStatus"]);
+        else
+            Assert.False(problem.Extensions.ContainsKey("bankStatus"));
+        Assert.False(problem.Extensions.ContainsKey("bankErrorCode"));
+        // The hint about the token belongs to a refused token only.
+        Assert.Equal(
+            expectedCode == "sepa-bank-unauthorized",
+            problem.Detail!.Contains("full access token", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("""{"error":"invalid_token","error_description":"Invalid access token: secret"}""", "invalid_token")]
+    [InlineData("""{"errors":[{"code":"NOT_VALID","message":"url https://x/webhooks/wise/secret did not answer","path":"delivery.url"}]}""", "NOT_VALID")]
+    [InlineData("""{"code":"error.forbidden","message":"no"}""", "error.forbidden")]
+    // Text is not a code: it can repeat what was sent.
+    [InlineData("""{"timestamp":"2026-12-22T10:00:00Z","status":404,"error":"Not Found","path":"/v3/profiles/1/subscriptions"}""", null)]
+    [InlineData("""{"error":"https://x/webhooks/wise/secret"}""", null)]
+    [InlineData("""{"error":{"code":"nested"}}""", null)]
+    // Shaped like a token or an id, not like a word.
+    [InlineData("""{"error":"3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d"}""", null)]
+    [InlineData("""{"code":"a1b2c3d4e5f60718293a4b5c6d7e8f90"}""", null)]
+    [InlineData("""{"errors":[{"code":"ERR42"}]}""", null)]
+    // A value that is no code does not hide a code that follows it.
+    [InlineData("""{"errors":[{"code":"ERR42"},{"code":"NOT_VALID"}]}""", "NOT_VALID")]
+    [InlineData("""{"errors":[{"code":"https://x/webhooks/wise/secret"}],"code":"unauthorized"}""", "unauthorized")]
+    [InlineData("""{"code":"a1b2c3d4e5f60718293a4b5c6d7e8f90","error":"invalid_token"}""", "invalid_token")]
+    [InlineData("""{"errors":[{"code":"ERR42"}],"code":"a1b2","error":"Not Found"}""", null)]
+    [InlineData("""["invalid_token"]""", null)]
+    [InlineData("<html>Bad gateway</html>", null)]
+    [InlineData("", null)]
+    public void Only_a_code_is_taken_from_a_Wise_error_body(string body, string? expected)
+        => Assert.Equal(expected, WiseApiClient.ExtractErrorCode(body));
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Line)> Lines { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Lines.Add((logLevel, formatter(state, exception)));
     }
 
     [Fact]
@@ -1330,6 +1525,263 @@ public class WiseIsolationTests : IAsyncLifetime
         Assert.Equal(expectedOk, result.Ok);
         if (!expectedOk)
             Assert.Contains(StoreBIban, result.Message);
+    }
+
+    // Seen with a live personal token: Wise answers 403 on account details
+    // (no SCA challenge) while profiles, balances and statements are served.
+    private static WiseSource RefusedAccountDetailsSource(
+        SepaConfigService configService,
+        SepaMatchingService matching,
+        string statementJson,
+        List<string> requestedPaths,
+        SepaIsolationDatabase database,
+        string? refusedPathSuffix = "/account-details")
+    {
+        var httpHandler = new MockWiseHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            requestedPaths.Add(path);
+            if (refusedPathSuffix is not null && path.EndsWith(refusedPathSuffix))
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (path.EndsWith("/profiles"))
+                return JsonOk("""[{"id":444,"type":"PERSONAL","fullName":"Private Person"},{"id":555,"type":"BUSINESS","fullName":"Refused Details Ltd"}]""");
+            if (path.EndsWith("/account-details"))
+                return JsonOk("[]");
+            if (path.EndsWith("/balances"))
+                return JsonOk("""[{"id":333,"currency":"EUR","type":"STANDARD"}]""");
+            if (path.EndsWith("/statement.json"))
+                return JsonOk(statementJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var apiClient = new WiseApiClient(new FixedHttpClientFactory(new HttpClient(httpHandler)));
+        return new WiseSource(
+            apiClient, new WiseAccountDirectory(apiClient), new WiseTransactionProcessor(), configService, database.Factory,
+            matching, NullLogger<WiseSource>.Instance);
+    }
+
+    private static string BankDetailsList(params string[] ibans)
+        => "[" + string.Join(",", ibans.Select(iban =>
+            "{\"accountNumbers\":[{\"accountType\":\"IBAN\",\"accountNumber\":\"" + iban + "\"}],\"deprecated\":false}")) + "]";
+
+    [Theory]
+    // The statement names the store IBAN: that alone verifies it.
+    [InlineData("A", true, null)]
+    // One balance with two IBANs: the store's one counts when it is among them.
+    [InlineData("B,A", true, null)]
+    // Another IBAN only: refused, and the profile picked blind is pointed out.
+    [InlineData("B", false, "set its Profile ID")]
+    // No IBAN anywhere: said as such, with the shape Wise sent, not as a wrong IBAN.
+    [InlineData("", false, "Wise reports no receiving IBAN")]
+    public async Task WiseTest_WithAccountDetailsRefused_JudgesByTheStatementAlone(
+        string statementIbans, bool expectedOk, string? expectedInMessage)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "wise-refused-details-" + (statementIbans.Length == 0 ? "none" : statementIbans.Replace(",", "-")),
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Details Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-refused-details-" + statementIbans,
+        });
+
+        var ibans = statementIbans.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(name => name == "A" ? StoreAIban : StoreBIban)
+            .ToArray();
+        var statement = "{\"bankDetails\":" + (ibans.Length == 0 ? "null" : BankDetailsList(ibans)) + ",\"transactions\":[]}";
+        var requested = new List<string>();
+        var source = RefusedAccountDetailsSource(
+            configService,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            statement, requested, _database);
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.Equal(expectedOk, result.Ok);
+        if (expectedInMessage is not null)
+            Assert.Contains(expectedInMessage, result.Message);
+        if (ibans.Length == 0)
+            Assert.Contains("bankDetails: null", result.Message);
+        // Without account details the business profile is the one read.
+        Assert.Contains(requested, path => path.EndsWith("/profiles/555/balances"));
+        Assert.DoesNotContain(requested, path => path.EndsWith("/profiles/444/balances"));
+    }
+
+    [Theory]
+    [InlineData("/balances", "Wise denied access to balances (403 Forbidden)")]
+    [InlineData("/statement.json", "Wise denied access to balance statements (403 Forbidden)")]
+    public async Task WiseTest_NamesTheRequestWiseRefused(string refusedPathSuffix, string expectedMessageStart)
+    {
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var settings = new SepaStoreSettings
+        {
+            StoreId = "wise-refused" + refusedPathSuffix.Replace('/', '-').Replace('.', '-'),
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-refused" + refusedPathSuffix,
+        });
+
+        var source = RefusedAccountDetailsSource(
+            configService,
+            new SepaMatchingService(_database.Factory, new RecordingSpy(), NullLogger<SepaMatchingService>.Instance),
+            "{\"transactions\":[]}", [], _database, refusedPathSuffix);
+
+        var result = await source.TestAsync(settings, CancellationToken.None);
+
+        Assert.False(result.Ok);
+        Assert.StartsWith(expectedMessageStart, result.Message);
+        Assert.DoesNotContain("SCA RSA public key registration", result.Message);
+    }
+
+    [Theory]
+    // The statement names the IBAN the payment was requested for: settled.
+    [InlineData("own", SepaPaymentRequestState.Confirmed)]
+    // It names another one only: never settled on the store's say-so.
+    [InlineData("other", SepaPaymentRequestState.ManualReview)]
+    // It names none, and account details are refused: no evidence of the
+    // receiving account at all, so nothing is recorded.
+    [InlineData("none", SepaPaymentRequestState.ManualReview)]
+    public async Task WisePoll_WithAccountDetailsRefused_SettlesOnlyByTheStatementIban(
+        string statementNames, string expectedState)
+    {
+        var statementNamesStoreIban = statementNames == "own";
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var recorder = new RecordingSpy();
+        var matching = new SepaMatchingService(_database.Factory, recorder, NullLogger<SepaMatchingService>.Instance);
+        var storeId = "wise-poll-refused-details-" + statementNames;
+        var reference = "WISEREFUSED" + statementNames.ToUpperInvariant();
+
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "EU",
+            Iban = StoreAIban,
+            Beneficiary = "Refused Details Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-poll-refused-" + reference,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        await using (var ctx = _database.Factory.CreateContext())
+        {
+            ctx.SepaPaymentRequests.Add(new SepaPaymentRequest
+            {
+                Reference = reference,
+                ReferenceKind = "E2E",
+                InvoiceId = "inv-" + reference,
+                StoreId = storeId,
+                Backend = WiseSource.BackendId,
+                State = SepaPaymentRequestState.Pending,
+                AmountDue = 30.00m,
+                Currency = "EUR",
+                Iban = StoreAIban,
+                QrPayload = "BCD",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await ctx.SaveChangesAsync();
+        }
+
+        var bankDetails = statementNames switch
+        {
+            "own" => BankDetailsList(StoreBIban, StoreAIban),
+            "other" => BankDetailsList(StoreBIban),
+            _ => "null",
+        };
+        var statement = "{\"bankDetails\":" + bankDetails
+            + ",\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"date\":\"2026-12-21T12:00:00Z\","
+            + "\"amount\":{\"value\":30.00,\"currency\":\"EUR\"},\"referenceNumber\":\"IN-" + reference + "\","
+            + "\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + reference + "\"}}]}";
+        var source = RefusedAccountDetailsSource(configService, matching, statement, [], _database);
+
+        await source.PollStoreAsync(settings, CancellationToken.None);
+
+        Assert.Equal(statementNamesStoreIban ? 1 : 0, recorder.Recorded.Count);
+        await using var verifyCtx = _database.Factory.CreateContext();
+        var stored = await verifyCtx.SepaPaymentRequests.SingleAsync(r => r.Reference == reference);
+        Assert.Equal(expectedState, stored.State);
+    }
+
+    [Theory]
+    // The Slovak codes put the reference in front of the merchant's message,
+    // and a bank may pass the text on in capitals.
+    [InlineData("QR-5f0c1d2e3a4b49c8a7d6e5f401234567 DAKUJEME ZA NAKUP", SepaPaymentRequestState.Confirmed)]
+    [InlineData("PLATBA QR-5F0C1D2E3A4B49C8A7D6E5F401234567", SepaPaymentRequestState.Confirmed)]
+    // A text naming this reference and another one is not guessed at.
+    [InlineData("QR-5f0c1d2e3a4b49c8a7d6e5f401234567 QR-00000000000000000000000000000002", SepaPaymentRequestState.ManualReview)]
+    public async Task WisePoll_FindsTheReferenceInsideTheRemittanceText(string paymentReference, string expectedState)
+    {
+        const string reference = "QR-5f0c1d2e3a4b49c8a7d6e5f401234567";
+        var configService = new SepaConfigService(_database.Factory, new EphemeralDataProtectionProvider());
+        var recorder = new RecordingSpy();
+        var matching = new SepaMatchingService(_database.Factory, recorder, NullLogger<SepaMatchingService>.Instance);
+        var storeId = "wise-poll-remittance-" + Math.Abs(paymentReference.GetHashCode());
+
+        var settings = new SepaStoreSettings
+        {
+            StoreId = storeId,
+            Enabled = true,
+            CountryProfile = "SK",
+            Iban = StoreAIban,
+            Beneficiary = "Remittance Ltd",
+            ConfirmationBackend = WiseSource.BackendId,
+        };
+        configService.ApplyCredentials(settings, new SepaBackendCredentials
+        {
+            WiseEnvironment = "PROD",
+            WiseApiToken = "wise-token-remittance-" + storeId,
+        });
+        await configService.SaveSettingsAsync(settings);
+
+        await using (var ctx = _database.Factory.CreateContext())
+        {
+            ctx.SepaPaymentRequests.Add(new SepaPaymentRequest
+            {
+                Reference = reference,
+                ReferenceKind = "E2E",
+                InvoiceId = "inv-remittance",
+                StoreId = storeId,
+                Backend = WiseSource.BackendId,
+                State = SepaPaymentRequestState.Pending,
+                AmountDue = 30.00m,
+                Currency = "EUR",
+                Iban = StoreAIban,
+                QrPayload = "https://payme.sk/2/m/PME",
+                CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await ctx.SaveChangesAsync();
+        }
+
+        var statement = "{\"bankDetails\":" + BankDetailsList(StoreAIban)
+            + ",\"query\":{\"currency\":\"EUR\"},\"transactions\":[{\"type\":\"CREDIT\",\"date\":\"2026-12-21T12:00:00Z\","
+            + "\"amount\":{\"value\":30.00,\"currency\":\"EUR\"},\"referenceNumber\":\"IN-REMITTANCE\","
+            + "\"details\":{\"type\":\"DEPOSIT\",\"paymentReference\":\"" + paymentReference + "\"}}]}";
+        var source = RefusedAccountDetailsSource(configService, matching, statement, [], _database);
+
+        await source.PollStoreAsync(settings, CancellationToken.None);
+
+        Assert.Equal(expectedState == SepaPaymentRequestState.Confirmed ? 1 : 0, recorder.Recorded.Count);
+        await using var verifyCtx = _database.Factory.CreateContext();
+        var stored = await verifyCtx.SepaPaymentRequests.SingleAsync(r => r.Reference == reference);
+        Assert.Equal(expectedState, stored.State);
     }
 
     private static HttpResponseMessage JsonOk(string json)

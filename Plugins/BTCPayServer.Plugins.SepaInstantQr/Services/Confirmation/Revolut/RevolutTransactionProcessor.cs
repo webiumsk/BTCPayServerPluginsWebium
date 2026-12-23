@@ -49,17 +49,6 @@ public partial class RevolutTransactionProcessor
         "transfer",
     };
 
-    [GeneratedRegex(@"QR-[0-9a-fA-F]{32}")]
-    private static partial Regex EndToEndPattern();
-
-    // Lookahead: the closing slash also opens the next /VS, so "/VS1/VS2/"
-    // must yield both symbols and be flagged ambiguous.
-    [GeneratedRegex(@"/VS([0-9]{1,10})(?=/|$)", RegexOptions.IgnoreCase)]
-    private static partial Regex StructuredVsPattern();
-
-    [GeneratedRegex(@"^\d{1,10}$")]
-    private static partial Regex PlainVsPattern();
-
     public IReadOnlyList<RevolutCredit> ParseTransactions(JsonDocument document)
     {
         if (document.RootElement.ValueKind != JsonValueKind.Array)
@@ -155,48 +144,7 @@ public partial class RevolutTransactionProcessor
     }
 
     internal static string? ResolveReference(string? rawReference, out bool ambiguous)
-    {
-        ambiguous = false;
-        if (string.IsNullOrWhiteSpace(rawReference))
-            return null;
-
-        var trimmed = rawReference.Trim();
-
-        var e2eMatches = EndToEndPattern().Matches(trimmed)
-            .Select(m => m.Value)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        var structuredMatches = StructuredVsPattern().Matches(trimmed)
-            .Select(m => m.Groups[1].Value)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-
-        // Cross-format ambiguity (both a QR- E2E and a /VS... reference in one
-        // payment reference) routes to manual review instead of guessing.
-        if (e2eMatches.Length > 0 && structuredMatches.Length > 0)
-        {
-            ambiguous = true;
-            return e2eMatches[0];
-        }
-
-        if (e2eMatches.Length > 0)
-        {
-            ambiguous = e2eMatches.Length > 1;
-            return e2eMatches[0];
-        }
-
-        if (structuredMatches.Length > 0)
-        {
-            ambiguous = structuredMatches.Length > 1;
-            return structuredMatches[0];
-        }
-
-        if (PlainVsPattern().IsMatch(trimmed))
-            return trimmed;
-
-        return null;
-    }
+        => RemittanceReference.Resolve(rawReference, out ambiguous);
 
     private static string? GetString(JsonElement obj, string property)
         => obj.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String

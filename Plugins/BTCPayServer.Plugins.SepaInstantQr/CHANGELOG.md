@@ -1,5 +1,113 @@
 # Changelog
 
+## 0.9.0.5 - unreleased
+
+- The code of a Wise error is the first value shaped like a code: a value
+  that is not one (an entry of `errors` or the member `code`) no longer hides
+  a usable code that follows it, so the message, the server log and
+  `bankErrorCode` keep the reason in that case too.
+- The token notice of the Wise section names the whole registration endpoint
+  with the store in it and the API key permission the call needs.
+
+## 0.9.0.4 - unreleased
+
+- A refused webhook registration can be told apart by a caller:
+  - The `502` of a failed Wise or Revolut webhook registration (and of the
+    Wise profile lookup ahead of it) carries, next to `detail`, the members
+    `code`, `bank`, and - when the bank answered - `bankStatus` and
+    `bankErrorCode`. `code` is `sepa-bank-unauthorized` (the bank answered
+    `401` or `403`), `sepa-bank-refused` (any other error status) or
+    `sepa-bank-unavailable` (no usable answer). A panel that does not show
+    the text of a `5xx` can say what happened from these.
+  - When Wise refuses the token for the registration, `detail` adds that a
+    full access token is needed and that polling carries on.
+- The Wise section of the settings page explains the two kinds of API token:
+  a read-only one confirms payments by polling, a full access one is needed
+  only for the webhook - with a warning about what such a token can do in the
+  account.
+
+## 0.9.0.3 - unreleased
+
+- A refused webhook registration says why:
+  - A failed Wise or Revolut webhook registration (and a failed Wise profile
+    lookup ahead of it) answered `502` with the reason in `detail` and wrote
+    nothing to the server log. A panel in front of the API that shows one
+    "server error" for every `5xx` left the operator with nothing to go by.
+    The reason is now a warning in the BTCPay log as well:
+    `SEPA Instant QR: Wise webhook registration failed for store ...`.
+  - A refused Wise request names the short error code Wise gave with it, e.g.
+    `Wise API returned 401 for webhook subscriptions (invalid_token).`. Only a
+    value shaped like a code is taken from the error body - its text can
+    repeat the API token or the webhook address and is left out. From
+    0.9.0.4 a code is words only (letters joined by `_`, `.` or `-`, no
+    digits), so that no token or id can pass for one.
+  - Seen live with this version: Wise answered `403` (`unauthorized`) to the
+    webhook registration for a token that passed the backend test, and
+    accepted it for a full access token of the same account. README notes
+    which token the webhook needs.
+
+## 0.9.0.2 - unreleased
+
+- Slovak QR codes with Wise or Revolut:
+  - Seen live with Wise: a payment made from a PayMe / PAY by square code was
+    never confirmed. Both formats carry the payment reference as the SEPA
+    end-to-end id only, and Wise reports just the remittance text of an
+    incoming transfer, so the credit arrived with nothing to match it by.
+  - For a store confirmed by Wise or Revolut the reference now also leads the
+    message of a PayMe / PAY by square code, followed by the store's own
+    message. The end-to-end id is unchanged, and so are the codes of every
+    other backend and of the EU and CZ profiles. Revolut is included because
+    it is matched by remittance text as well; that it hides the end-to-end id
+    the same way was not tested live.
+  - Wise credits are matched by the reference found inside the remittance
+    text (as Revolut credits already were), not by the text as a whole, and
+    in either letter case - a bank may pass the text on in capitals. A text
+    naming more than one reference goes to manual review. `QR-` followed by
+    more than 32 hex digits is not a reference and is not cut down to one.
+  - A Wise credit without a reference number is still identified by its whole
+    remittance text, so two such credits of one reference with different
+    texts stay two bank events.
+  - A payment made from a code issued before this version is not matched
+    afterwards either; confirm it by hand.
+
+## 0.9.0.1 - unreleased
+
+- Wise with a token that may not read account details:
+  - Seen on a live account (the personal and the business profile of one
+    personal API token): Wise answers `403` (no SCA challenge) on
+    `GET /v1/profiles/{id}/account-details`, while profiles and balances are
+    served. This used to fail the whole backend with
+    "Wise denied access (403 Forbidden)". The profile is now picked without
+    account details - the configured Profile ID, else the business profile
+    first - and the receiving IBAN is verified from the balance statement alone.
+  - The statement's `bankDetails` is read in two shapes: an object with `iban`,
+    and a list of bank details whose `accountNumbers` carry an entry of type
+    `IBAN`. A balance with several IBANs verifies a payment when the IBAN the
+    payment was requested for is among them. Wise documents the field only as
+    "object or null"; the list shape is not confirmed against a live statement
+    yet.
+  - "Test confirmation backend" names the request Wise refused (balances,
+    account details, balance statements) instead of pointing at the token and
+    the SCA key for all of them. When Wise names no receiving IBAN at all, the
+    test says so and lists the property names (no values) of the statement's
+    `bankDetails`, so a shape this version does not read can be reported.
+  - Confirmed on that account with this version: the business profile's
+    balance statement is served after the SCA signature and names the
+    receiving IBAN, so "Test confirmation backend" passes. Which region an
+    account has to be based in for Wise to serve statements to a personal
+    token is not established by this; a passing test remains the check.
+- Webhook addresses without a separate setting:
+  - The host names the server's reverse proxy serves it under are approved
+    webhook addresses as well. They are read from the `VIRTUAL_HOST` variable
+    of the BTCPay process, which btcpayserver-docker fills from `BTCPAY_HOST`
+    and `BTCPAY_ADDITIONAL_HOSTS`. A control panel that passes such an alias as
+    `publicBaseUrl` no longer needs it listed in
+    `BTCPAY_SEPA_WEBHOOK_BASE_URLS`; that setting stays for addresses the proxy
+    variable does not name.
+  - Only plain DNS names count (no wildcard, no nginx-proxy pattern, no IP
+    literal, no local name). They are taken as HTTPS under the server's root
+    path. Any other `publicBaseUrl` is still refused with 400.
+
 ## 0.9.0.0 - unreleased
 
 - Pluggable confirmation foundation:

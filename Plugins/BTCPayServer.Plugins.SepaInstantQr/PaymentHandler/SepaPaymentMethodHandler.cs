@@ -102,12 +102,13 @@ public class SepaPaymentMethodHandler : IPaymentMethodHandler
         var due = context.Prompt.Calculate().Due;
 
         var reference = await AcquireReferenceAsync(settings);
+        _confirmationSources.Value.TryGetValue(settings.ConfirmationBackend, out var confirmationSource);
         var qrPayload = qrBuilder.Build(new SepaQrRequest(
             settings.Iban,
             settings.Beneficiary,
             due,
             reference,
-            settings.Message,
+            QrMessage(qrBuilder, confirmationSource, reference, settings.Message),
             settings.Bic,
             Currency: context.Prompt.Currency));
 
@@ -148,6 +149,18 @@ public class SepaPaymentMethodHandler : IPaymentMethodHandler
             "Created SEPA prompt for invoice {InvoiceId}: reference {Reference} ({Profile})",
             invoice.Id, reference, settings.CountryProfile);
     }
+
+    /// <summary>
+    /// The message of the QR code. A bank that reports only the remittance
+    /// text of a credit (Wise, Revolut) never sees a reference that travels as
+    /// the end-to-end id alone (PayMe, PAY by square), so for that pairing the
+    /// reference leads the message.
+    /// </summary>
+    internal static string? QrMessage(
+        IQrPayloadBuilder qrBuilder, IPaymentConfirmationSource? source, string reference, string? merchantMessage)
+        => qrBuilder.CarriesReferenceOnlyAsEndToEndId && source?.MatchesByRemittanceText == true
+            ? RemittanceReference.WithReference(reference, merchantMessage)
+            : merchantMessage;
 
     private async Task<string> AcquireReferenceAsync(SepaStoreSettings settings)
     {
