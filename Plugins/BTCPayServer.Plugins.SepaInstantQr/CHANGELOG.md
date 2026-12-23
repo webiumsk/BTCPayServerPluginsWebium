@@ -29,7 +29,9 @@
   - A refused Wise request names the short error code Wise gave with it, e.g.
     `Wise API returned 401 for webhook subscriptions (invalid_token).`. Only a
     value shaped like a code is taken from the error body - its text can
-    repeat the API token or the webhook address and is left out.
+    repeat the API token or the webhook address and is left out. From
+    0.9.0.4 a code is words only (letters joined by `_`, `.` or `-`, no
+    digits), so that no token or id can pass for one.
   - Seen live with this version: Wise answered `403` (`unauthorized`) to the
     webhook registration for a token that passed the backend test, and
     accepted it for a full access token of the same account. README notes

@@ -357,14 +357,18 @@ public partial class WiseApiClient
         return JsonDocument.Parse(raw);
     }
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")]
+    // Words joined by "_", "." or "-", and no digit: an API token, a webhook
+    // token or an id of any kind has digits in it and is not taken for a code.
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z_.\-]{0,39}$")]
     private static partial Regex ErrorCodePattern();
 
     /// <summary>
     /// The short code of a Wise error body (<c>errors[].code</c>, <c>code</c>
     /// or <c>error</c>), for the message and the log. Only a value shaped like
     /// a code is taken: the free text next to it can repeat the request, the
-    /// webhook address with its token included, or the API token itself.
+    /// webhook address with its token included, or the API token itself - and
+    /// a code that is no word (it carries digits) is left out as well, so
+    /// that no identifier can pass for one.
     /// </summary>
     internal static string? ExtractErrorCode(string? body)
     {

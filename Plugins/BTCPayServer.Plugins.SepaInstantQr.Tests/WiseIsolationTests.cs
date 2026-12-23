@@ -698,6 +698,10 @@ public class WiseIsolationTests : IAsyncLifetime
     [InlineData("""{"timestamp":"2026-12-22T10:00:00Z","status":404,"error":"Not Found","path":"/v3/profiles/1/subscriptions"}""", null)]
     [InlineData("""{"error":"https://x/webhooks/wise/secret"}""", null)]
     [InlineData("""{"error":{"code":"nested"}}""", null)]
+    // Shaped like a token or an id, not like a word.
+    [InlineData("""{"error":"3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d"}""", null)]
+    [InlineData("""{"code":"a1b2c3d4e5f60718293a4b5c6d7e8f90"}""", null)]
+    [InlineData("""{"errors":[{"code":"ERR42"}]}""", null)]
     [InlineData("""["invalid_token"]""", null)]
     [InlineData("<html>Bad gateway</html>", null)]
     [InlineData("", null)]
