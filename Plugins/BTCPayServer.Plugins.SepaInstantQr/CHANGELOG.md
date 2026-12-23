@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0.5 - unreleased
+
+- The code of a Wise error is the first value shaped like a code: a value
+  that is not one (an entry of `errors` or the member `code`) no longer hides
+  a usable code that follows it, so the message, the server log and
+  `bankErrorCode` keep the reason in that case too.
+- The token notice of the Wise section names the whole registration endpoint
+  with the store in it and the API key permission the call needs.
+
 ## 0.9.0.4 - unreleased
 
 - A refused webhook registration can be told apart by a caller:

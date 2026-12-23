@@ -702,6 +702,11 @@ public class WiseIsolationTests : IAsyncLifetime
     [InlineData("""{"error":"3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d"}""", null)]
     [InlineData("""{"code":"a1b2c3d4e5f60718293a4b5c6d7e8f90"}""", null)]
     [InlineData("""{"errors":[{"code":"ERR42"}]}""", null)]
+    // A value that is no code does not hide a code that follows it.
+    [InlineData("""{"errors":[{"code":"ERR42"},{"code":"NOT_VALID"}]}""", "NOT_VALID")]
+    [InlineData("""{"errors":[{"code":"https://x/webhooks/wise/secret"}],"code":"unauthorized"}""", "unauthorized")]
+    [InlineData("""{"code":"a1b2c3d4e5f60718293a4b5c6d7e8f90","error":"invalid_token"}""", "invalid_token")]
+    [InlineData("""{"errors":[{"code":"ERR42"}],"code":"a1b2","error":"Not Found"}""", null)]
     [InlineData("""["invalid_token"]""", null)]
     [InlineData("<html>Bad gateway</html>", null)]
     [InlineData("", null)]

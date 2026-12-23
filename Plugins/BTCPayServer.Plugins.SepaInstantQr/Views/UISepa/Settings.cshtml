@@ -204,11 +204,16 @@
                         reference, amount and receiving IBAN match.
                     </p>
                     <p class="mb-2">
-                        <strong>Full access token:</strong> needed only for the real-time webhook
-                        (registered through the API, <code>POST wise/webhook/register</code>). Wise then
-                        notifies the server the moment a payment arrives, and the server reads the
-                        statement right away instead of waiting for the next minute. Wise refuses to
-                        register the webhook for a read-only token.
+                        <strong>Full access token:</strong> needed only for the real-time webhook.
+                        Wise then notifies the server the moment a payment arrives, and the server
+                        reads the statement right away instead of waiting for the next minute. Wise
+                        refuses to register the webhook for a read-only token.
+                    </p>
+                    <p class="mb-2">
+                        The webhook is registered through the API, not on this page:
+                        <code>POST /api/v1/stores/@Model.StoreId/plugins/sepa-instant-qr/wise/webhook/register</code>,
+                        called with a BTCPay API key that may modify the settings of this store
+                        (<code>btcpay.store.canmodifystoresettings</code>).
                     </p>
                     <p class="mb-0">
                         <strong>Warning:</strong> a full access token can do more than read - the Wise

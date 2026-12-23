@@ -382,21 +382,18 @@ public partial class WiseApiClient
             if (root.ValueKind != JsonValueKind.Object)
                 return null;
 
-            string? code = null;
+            // The first value shaped like a code wins: one that is not is
+            // passed over, it does not hide a usable code further on.
             if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
             {
                 foreach (var error in errors.EnumerateArray())
                 {
-                    if (error.ValueKind != JsonValueKind.Object)
-                        continue;
-                    code = GetString(error, "code");
-                    if (code is not null)
-                        break;
+                    if (error.ValueKind == JsonValueKind.Object && AsErrorCode(GetString(error, "code")) is { } listed)
+                        return listed;
                 }
             }
 
-            code ??= GetString(root, "code") ?? GetString(root, "error");
-            return code is not null && ErrorCodePattern().IsMatch(code) ? code : null;
+            return AsErrorCode(GetString(root, "code")) ?? AsErrorCode(GetString(root, "error"));
         }
         catch (JsonException)
         {
@@ -505,6 +502,9 @@ public partial class WiseApiClient
             }
         }
     }
+
+    private static string? AsErrorCode(string? value)
+        => value is not null && ErrorCodePattern().IsMatch(value) ? value : null;
 
     private static string? GetString(JsonElement element, string property)
         => element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
