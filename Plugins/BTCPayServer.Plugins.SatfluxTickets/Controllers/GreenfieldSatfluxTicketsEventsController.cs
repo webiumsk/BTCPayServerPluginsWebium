@@ -62,7 +62,10 @@ public class GreenfieldSatfluxTicketsEventsController(StoreRepository storeRepo,
             .Select(g => new { EventId = g.Key, Count = g.Count() })
             .ToDictionary(x => x.EventId, x => x.Count);
 
-        var result = await Task.WhenAll(events.Select(e => ToEventData(e, ticketSoldByEvent.GetValueOrDefault(e.Id, 0))));
+        // One at a time: ToEventData builds a link with the request's Url helper, which is not thread-safe.
+        var result = new List<EventData>(events.Count);
+        foreach (var e in events)
+            result.Add(await ToEventData(e, ticketSoldByEvent.GetValueOrDefault(e.Id, 0)));
         return Ok(result);
     }
 
