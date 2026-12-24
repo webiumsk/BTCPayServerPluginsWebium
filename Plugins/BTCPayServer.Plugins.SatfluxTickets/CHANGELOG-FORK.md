@@ -1,3 +1,8 @@
+# 2.2.3.4 (event list crash)
+
+- Build the Greenfield event list one event at a time. Events with a logo were mapped in parallel over the request's URL helper, which is not thread-safe; an occasional `ArgumentOutOfRangeException` (`chunkLength`) made the host disable the plugin and restart.
+- No change to the response, migrations or the required host (BTCPay 2.5.0).
+
 # 2.2.3.3 (BTCPay 2.5.0 compatibility)
 
 - Require BTCPay 2.5.0 for new artifacts. Earlier artifacts cannot send ticket or reminder email on a 2.5.0 host, which ships MailKit 5.
