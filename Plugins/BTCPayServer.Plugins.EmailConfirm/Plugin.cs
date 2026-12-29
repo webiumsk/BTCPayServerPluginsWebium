@@ -1,6 +1,7 @@
 #nullable enable
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Plugins.EmailConfirm.Services;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BTCPayServer.Plugins.EmailConfirm;
@@ -14,8 +15,8 @@ public class EmailConfirmPlugin : BaseBTCPayServerPlugin
 
     public override void Execute(IServiceCollection services)
     {
-        // The controller is picked up automatically as an MVC application part;
-        // nothing else to register.
+        // The controllers are picked up automatically as an MVC application part.
+        services.AddSingleton<IStoreOwnership, StoreOwnership>();
         base.Execute(services);
     }
 }
